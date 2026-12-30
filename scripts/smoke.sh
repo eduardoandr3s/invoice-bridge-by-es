@@ -24,3 +24,47 @@ post_json invoices '{"customerId":1,"number":"F-001","amount":42.75}'
 post_json invoices/1/send '{"provider":"RECOVER"}'
 curl -fsS -u "reader:$READER_PASSWORD" "$base/invoices/1" |
     python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["status"]=="SENT" and data["attempts"]==2, data; print(data)'
+
+# Two independent HTTP requests must serialize on the same PostgreSQL row.
+post_json invoices '{"customerId":1,"number":"F-002","amount":18.50}'
+python3 - "$base" <<'PY'
+import base64
+import concurrent.futures
+import json
+import os
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+base = sys.argv[1]
+auth = base64.b64encode(("admin:" + os.environ["ADMIN_PASSWORD"]).encode()).decode()
+headers = {"Authorization": "Basic " + auth, "Content-Type": "application/json"}
+start = threading.Barrier(2, timeout=10)
+
+
+def send():
+    request = urllib.request.Request(base + "/invoices/2/send", b'{"provider":"SUCCESS"}', headers)
+    start.wait()
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+def get(path):
+    with urllib.request.urlopen(urllib.request.Request(base + path, headers=headers), timeout=10) as response:
+        return json.load(response)
+
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    requests = [pool.submit(send) for _ in range(2)]
+    statuses = sorted(request.result() for request in requests)
+assert statuses == [200, 409], statuses
+invoice = get("/invoices/2")
+assert invoice["status"] == "SENT" and invoice["attempts"] == 1, invoice
+attempts = [op for op in get("/operations") if op["resourceId"] == 2 and op["action"].startswith("SEND_")]
+assert len(attempts) == 1 and attempts[0]["action"] == "SEND_SUCCESS_SENT", attempts
+print("Concurrent requests:", statuses, "persisted attempts:", len(attempts))
+PY

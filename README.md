@@ -62,3 +62,19 @@ El simulador admite `SUCCESS` (éxito inmediato), `RECOVER` (éxito al segundo i
 ## Alcance
 
 Las cuentas son globales y los listados carecen de paginación. Consulta [Seguridad](SECURITY.md) antes de exponer la API. El MVP usa datos de demostración, un importe total por factura y proveedores locales simulados. Quedan fuera el desglose fiscal, los pagos y la emisión oficial.
+
+## Arquitectura modular
+
+InvoiceBridge se despliega como un único JAR y utiliza una base de datos. Cada módulo de negocio conserva sus controladores, DTO, servicios, entidades y repositorios en `internal`. El paquete `api` contiene exclusivamente contratos Java que consumen otros módulos. Las rutas REST siguen bajo `/api`.
+
+| Módulo | Contrato ofrecido a otros módulos | Dependencias permitidas |
+| --- | --- | --- |
+| `companies` | `CompanyDirectory` comprueba la existencia de una empresa | operations |
+| `customers` | `CustomerDirectory` resuelve el cliente y su empresa | companies, operations |
+| `invoices` | La creación y el envío se exponen por HTTP | customers, integrations, operations |
+| `integrations` | `DeliveryGateway` ejecuta un intento del proveedor indicado | Ninguna |
+| `operations` | `OperationLog` registra una acción del usuario autenticado | Ninguna |
+
+El paquete `security` configura los permisos globales y `web` traduce conflictos de integridad a HTTP 409. Los servicios abren la transacción de escritura. El registro de operaciones requiere esa misma transacción, de modo que un error al guardar el historial revierte el cambio. Un fallo simulado del proveedor sí se guarda, junto con cada intento realizado.
+
+[ArchitectureTest](src/test/java/es/invoicebridge/ArchitectureTest.java) verifica los límites de los módulos y la ausencia de ciclos con ArchUnit. La prueba de Docker también lanza dos envíos simultáneos de una misma factura en PostgreSQL y comprueba que solo uno se registra como entregado.

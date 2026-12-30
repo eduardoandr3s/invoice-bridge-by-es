@@ -1,4 +1,4 @@
-package es.invoicebridge;
+package es.invoicebridge.security;
 
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.Filter;

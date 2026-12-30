@@ -5,10 +5,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import tools.jackson.databind.ObjectMapper;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.http.HttpHeaders.AUTHORIZATION;
@@ -32,6 +34,85 @@ class InvoiceApiTest {
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper mapper;
+    @Autowired JdbcTemplate jdbc;
+
+    @Test
+    void listsCreatedCompaniesAndCustomersWithTheirPublicFields() throws Exception {
+        long company = company("  Bridge  ");
+        long customer = customer(company, "client");
+        mvc.perform(get("/api/companies").header(AUTHORIZATION, READER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.id == " + company + ")].name", hasItem("Bridge")));
+        mvc.perform(get("/api/customers").header(AUTHORIZATION, READER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.id == " + customer + " && @.companyId == " + company
+                        + " && @.name == 'client')].email", hasItem("client@example.org")));
+    }
+
+    @Test
+    void rejectsMalformedInputsAndUnknownReferences() throws Exception {
+        mvc.perform(write("/api/companies", """
+                {"name":"  "}
+                """)).andExpect(status().isBadRequest());
+        mvc.perform(write("/api/customers", """
+                {"companyId":1,"name":"Unknown","email":"invalid"}
+                """)).andExpect(status().isBadRequest());
+        mvc.perform(write("/api/customers", """
+                {"companyId":9223372036854775807,"name":"Unknown","email":"unknown@example.org"}
+                """)).andExpect(status().isNotFound());
+        mvc.perform(get("/api/invoices/{id}", Long.MAX_VALUE).header(AUTHORIZATION, READER))
+                .andExpect(status().isNotFound());
+        String send = "/api/invoices/" + Long.MAX_VALUE + "/send";
+        mvc.perform(write(send, "{\"provider\":\"UNKNOWN\"}")).andExpect(status().isBadRequest());
+        mvc.perform(write(send, "{\"provider\":\"SUCCESS\"}")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void rollsBackInvoiceWhenItsOperationCannotBeRecorded() throws Exception {
+        long customer = customer(company("Rollback"), "rollback");
+        long lastOperation = jdbc.queryForObject("select max(id) from operation", Long.class);
+        jdbc.execute("alter table operation add constraint reject_invoice_log check "
+                + "(action <> 'CREATE_INVOICE' or id <= " + lastOperation + ")");
+        try {
+            mvc.perform(write("/api/invoices", invoice(customer, "ROLLBACK-1", "25.00")))
+                    .andExpect(status().isConflict());
+            assertThat(jdbc.queryForObject("select count(*) from invoice where customer_id = ?",
+                    Long.class, customer)).isZero();
+        } finally {
+            jdbc.execute("alter table operation drop constraint reject_invoice_log");
+        }
+    }
+
+    @Test
+    void rollsBackFirstAttemptAndInvoiceChangesWhenSecondOperationFails() throws Exception {
+        long customer = customer(company("Atomic"), "atomic");
+        long id = create("/api/invoices", invoice(customer, "ATOMIC-1", "25.00"));
+        jdbc.execute("alter table operation add constraint reject_recovery_log check "
+                + "(action <> 'SEND_RECOVER_SENT' or resource_id <> " + id + ")");
+        try {
+            mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
+                    .andExpect(status().isConflict());
+            mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, READER))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.attempts").value(0))
+                    .andExpect(jsonPath("$.status").value("PENDING"));
+            assertThat(jdbc.queryForObject(
+                    "select count(*) from operation where resource_id = ? and action like 'SEND%'",
+                    Long.class, id)).isZero();
+        } finally {
+            jdbc.execute("alter table operation drop constraint reject_recovery_log");
+        }
+        mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.attempts").value(2))
+                .andExpect(jsonPath("$.status").value("SENT"));
+        mvc.perform(get("/api/operations").header(AUTHORIZATION, READER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.resourceId == " + id +
+                        " && @.action == 'SEND_RECOVER_FAILED')].id", hasSize(1)))
+                .andExpect(jsonPath("$[?(@.resourceId == " + id +
+                        " && @.action == 'SEND_RECOVER_SENT')].createdAt", hasSize(1)));
+    }
 
     @Test
     void requiresCredentialsAndRestrictsReaderToQueries() throws Exception {
@@ -56,8 +137,20 @@ class InvoiceApiTest {
 
     @Test
     void sendsInvoiceAndMakesResultAvailableToReader() throws Exception {
-        long customer = customer(company("North"), "north");
-        long id = create("/api/invoices", invoice(customer, "N-001", "42.75"));
+        long company = company("North");
+        long customer = customer(company, "north");
+        var response = mvc.perform(write("/api/invoices", invoice(customer, " N-001 ", "42.75")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.id").isNumber())
+                .andExpect(jsonPath("$.companyId").value(company))
+                .andExpect(jsonPath("$.customerId").value(customer))
+                .andExpect(jsonPath("$.createdAt").isString())
+                .andExpect(jsonPath("$.number").value("N-001"))
+                .andExpect(jsonPath("$.amount").value(42.75))
+                .andExpect(jsonPath("$.attempts").value(0))
+                .andExpect(jsonPath("$.status").value("PENDING"))
+                .andReturn().getResponse();
+        long id = mapper.readTree(response.getContentAsByteArray()).get("id").asLong();
         mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"SUCCESS\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("SENT"));
@@ -102,7 +195,9 @@ class InvoiceApiTest {
         long third = customer(company("West"), "west");
         create("/api/invoices", invoice(first, "2026-001", "19.50"));
         mvc.perform(write("/api/invoices", invoice(second, "2026-001", "33.00")))
-                .andExpect(status().isConflict());
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409))
+                .andExpect(jsonPath("$.detail").value("Conflicto de datos. Comprueba la numeración."));
         create("/api/invoices", invoice(third, "2026-001", "19.50"));
     }
 
@@ -110,6 +205,8 @@ class InvoiceApiTest {
     void rejectsInvalidAmountsAndMissingCustomers() throws Exception {
         long customer = customer(company("Central"), "central");
         mvc.perform(write("/api/invoices", invoice(customer, "C-001", "-0.01")))
+                .andExpect(status().isBadRequest());
+        mvc.perform(write("/api/invoices", invoice(customer, "C-003", "0.001")))
                 .andExpect(status().isBadRequest());
         mvc.perform(write("/api/invoices", invoice(Long.MAX_VALUE, "C-002", "50")))
                 .andExpect(status().isNotFound());
