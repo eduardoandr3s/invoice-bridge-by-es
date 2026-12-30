@@ -1,0 +1,44 @@
+name: Verificar InvoiceBridge
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          # Solo main guarda dependencias públicas. Ninguna PR necesita escribir caché.
+          cache: ${{ github.event_name == 'push' && 'maven' || '' }}
+          cache-dependency-path: pom.xml
+
+      - name: Comprobar Docker y ejecutar pruebas
+        timeout-minutes: 20
+        run: |
+          docker info --format '{{.ServerVersion}}'
+          ./mvnw -B verify
+
+      - name: Extraer resultados sin propiedades, mensajes ni trazas
+        if: ${{ !cancelled() }}
+        run: python3 -I scripts/test-summary.py > "$RUNNER_TEMP/test-summary.json"
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: ${{ !cancelled() }}
+        with:
+          name: resultados-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/test-summary.json
+          retention-days: 7
+          if-no-files-found: error

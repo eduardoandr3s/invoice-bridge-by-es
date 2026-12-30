@@ -55,9 +55,18 @@ El simulador admite `SUCCESS` (éxito inmediato), `RECOVER` (éxito al segundo i
 
 ## Verificación y desarrollo
 
-- Con JDK 21, ejecuta `./mvnw verify`. JUnit y Mockito cubren permisos, validación, duplicados, envíos y reintentos. MockMvc utiliza H2 en modo PostgreSQL con la migración de Flyway.
+- Con JDK 21, ejecuta `./mvnw test` para las pruebas rápidas de Surefire con JUnit, Mockito, ArchUnit y MockMvc sobre H2. No requieren Docker.
+- Con JDK 21 y Docker en marcha, ejecuta `./mvnw verify`. Además de las pruebas rápidas, Failsafe ejecuta las clases `*IT` con Testcontainers y PostgreSQL 17. Usa puertos dinámicos y credenciales temporales, sin depender de Compose ni de un archivo `.env`.
 - Con Docker, Bash, OpenSSL, curl, Python 3 y el puerto 8080 libre, ejecuta `./scripts/smoke.sh`. Crea un proyecto Compose temporal y elimina sus contenedores y volumen al salir.
-- El cambio [invoice-mvp](openspec/changes/invoice-mvp/proposal.md) contiene la propuesta, el diseño, los requisitos y las tareas. Valídalo con `openspec validate invoice-mvp --strict`. Para otra funcionalidad usa `openspec new change nombre-del-cambio`.
+- El cambio [invoice-mvp](openspec/changes/archive/2026-12-31-invoice-mvp/proposal.md) contiene la propuesta, el diseño, los requisitos y las tareas. Valida la [especificación vigente](openspec/specs/billing/spec.md) con `openspec validate billing --type spec --strict`. Para otra funcionalidad usa `openspec new change nombre-del-cambio`.
+
+### Integración continua
+
+El [workflow de verificación](.github/workflows/verify.yml) ejecuta `./mvnw -B verify` con Temurin 21 en cada pull request y push a `main`. Solo los pushes a `main` usan la caché Maven. El artefacto `resultados-*` conserva durante siete días un resumen por clase, sin propiedades del entorno, trazas ni mensajes de error. Para generarlo localmente usa `python3 -I scripts/test-summary.py`.
+
+La suite comprueba la instalación limpia de Flyway, la conservación de datos desde V1, la unicidad por empresa, la reversión de intentos y la exclusión de envíos simultáneos. Cada clase inicia PostgreSQL en un contenedor nuevo. El Dockerfile ejecuta `package`, que termina antes de la fase de integración y permite construir la imagen sin acceso al motor Docker desde el contenedor.
+
+Si falla la verificación, revisa `target/surefire-reports` y `target/failsafe-reports`. Comprueba con `docker info` que el usuario puede acceder al motor y que se pueden descargar las imágenes de PostgreSQL y Testcontainers. Si Failsafe no encuentra pruebas, revisa el sufijo `IT` de las clases bajo `src/test/java`. La ausencia de pruebas de integración provoca un fallo de la verificación.
 
 ## Alcance
 

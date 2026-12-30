@@ -1,0 +1,137 @@
+package es.invoicebridge;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpHeaders;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.ObjectMapper;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.springframework.http.MediaType.APPLICATION_JSON;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class PostgresBillingIT extends PostgresTestSupport {
+    private static final String ADMIN = "Basic " + HttpHeaders.encodeBasicAuth("admin", "test-admin-password", null);
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper mapper;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired TransactionTemplate transactions;
+    @Autowired Flyway flyway;
+
+    @Test
+    void installsAllMigrationsOnPostgres17() {
+        assertThat(jdbc.queryForObject("show server_version_num", Integer.class))
+                .isBetween(170000, 179999);
+        flyway.validate();
+        assertThat(flyway.info().applied()).isNotEmpty();
+        assertThat(flyway.info().pending()).isEmpty();
+    }
+
+    @Test
+    void scopesInvoiceNumbersToCompanyAcrossCustomers() throws Exception {
+        long company = company("North");
+        long first = customer(company, "first");
+        long second = customer(company, "second");
+        long other = customer(company("South"), "third");
+
+        create(invoice(first));
+        mvc.perform(invoice(second)).andExpect(status().isConflict());
+        create(invoice(other));
+        assertThat(jdbc.queryForObject("select count(*) from invoice where company_id = ?", Long.class, company))
+                .isEqualTo(1L);
+    }
+
+    @Test
+    void rollsBackBothAttemptsWhenRecordingRecoveryFails() throws Exception {
+        long id = create(invoice(customer(company("Rollback"), "rollback")));
+        jdbc.execute("alter table operation add constraint reject_recovery check "
+                + "(resource_id <> " + id + " or action <> 'SEND_RECOVER_SENT')");
+        try {
+            mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
+                    .andExpect(status().isConflict());
+            assertInvoice(id, "PENDING", 0);
+            assertThat(deliveryActions(id)).isEmpty();
+        } finally {
+            jdbc.execute("alter table operation drop constraint reject_recovery");
+        }
+    }
+
+    @Test
+    void serializesTwoDeliveriesOnSeparatePostgresConnections() throws Exception {
+        long id = create(invoice(customer(company("Concurrent"), "concurrent")));
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var requests = transactions.execute(tx -> {
+                // Retener la fila hasta observar las dos conexiones esperando el bloqueo.
+                jdbc.queryForObject("select id from invoice where id = ? for update", Long.class, id);
+                var first = workers.submit(() -> send(id));
+                var second = workers.submit(() -> send(id));
+                await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                        assertThat(jdbc.queryForObject("""
+                                select count(*) from pg_stat_activity
+                                where datname = current_database() and wait_event_type = 'Lock'
+                                and query ilike '%invoice%'
+                                """, Long.class)).isEqualTo(2L));
+                return List.of(first, second);
+            });
+            assertThat(List.of(requests.getFirst().get(15, TimeUnit.SECONDS),
+                    requests.getLast().get(15, TimeUnit.SECONDS))).containsExactlyInAnyOrder(200, 409);
+        }
+        assertInvoice(id, "SENT", 1);
+        assertThat(deliveryActions(id)).containsExactly("SEND_SUCCESS_SENT");
+    }
+
+    private int send(long id) throws Exception {
+        return mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"SUCCESS\"}"))
+                .andReturn().getResponse().getStatus();
+    }
+
+    private void assertInvoice(long id, String status, int attempts) {
+        assertThat(jdbc.queryForMap("select status, attempts from invoice where id = ?", id))
+                .containsEntry("status", status).containsEntry("attempts", attempts);
+    }
+
+    private List<String> deliveryActions(long id) {
+        return jdbc.queryForList("select action from operation where resource_id = ? and action like 'SEND%'",
+                String.class, id);
+    }
+
+    private long company(String name) throws Exception {
+        return create(write("/api/companies", "{\"name\":\"" + name + "\"}"));
+    }
+
+    private long customer(long company, String name) throws Exception {
+        return create(write("/api/customers", """
+                {"companyId":%d,"name":"%s","email":"%s@example.org"}
+                """.formatted(company, name, name)));
+    }
+
+    private MockHttpServletRequestBuilder invoice(long customer) {
+        return write("/api/invoices", """
+                {"customerId":%d,"number":"F-001","amount":42.75}
+                """.formatted(customer));
+    }
+
+    private long create(MockHttpServletRequestBuilder request) throws Exception {
+        var response = mvc.perform(request).andExpect(status().isCreated()).andReturn().getResponse();
+        return mapper.readTree(response.getContentAsByteArray()).get("id").asLong();
+    }
+
+    private MockHttpServletRequestBuilder write(String path, String json) {
+        return post(path).header(HttpHeaders.AUTHORIZATION, ADMIN).contentType(APPLICATION_JSON).content(json);
+    }
+}

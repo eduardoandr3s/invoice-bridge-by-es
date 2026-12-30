@@ -19,7 +19,7 @@ Ninguna. La reorganización es interna.
 
 ### Modified Capabilities
 
-Ninguna. Se preservan los escenarios de [facturación del MVP](../../invoice-mvp/specs/billing/spec.md). Se declara `skip_specs: true` porque la refactorización mantiene los requisitos funcionales.
+Ninguna. Se preservan los escenarios de [facturación del MVP](../2026-12-31-invoice-mvp/specs/billing/spec.md). Se declara `skip_specs: true` porque la refactorización mantiene los requisitos funcionales.
 
 ## Impact
 
