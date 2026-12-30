@@ -1,0 +1,6 @@
+schema: spec-driven
+context: |
+  InvoiceBridge es un backend de portfolio en Java 21 y Spring Boot.
+  API REST, Spring Security, JPA, PostgreSQL, Flyway y Docker Compose.
+  Redactar en español y conservar encabezados y palabras clave de OpenSpec.
+  Probar los cambios con JUnit, Mockito y ./mvnw verify.
