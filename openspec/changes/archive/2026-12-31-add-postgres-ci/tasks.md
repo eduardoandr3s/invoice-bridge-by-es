@@ -15,10 +15,12 @@
 ## 3. Verificación
 
 - [x] 3.1 Ejecutar ./mvnw test sin Docker, ./mvnw verify con Docker y ./scripts/smoke.sh.
-- [ ] 3.2 Comprobar fallo ante Docker ausente y suite vacía. Validar sintaxis del workflow y revisar su primera ejecución autorizada.
+- [x] 3.2 Comprobar fallo ante Docker ausente y suite vacía. Validar sintaxis del workflow y revisar su primera ejecución autorizada.
 
 ## Resultado local
 
 Java 21 ejecutó 21 pruebas sin Docker y 5 adicionales con PostgreSQL 17 mediante Testcontainers. El ensayo de Compose confirmó un solo intento persistido ante dos peticiones concurrentes. Failsafe rechazó tanto la ausencia de Docker como una suite vacía. Se verificaron los tres SHA contra sus etiquetas y actionlint validó el workflow.
 
-De la tarea 3.2 queda revisar el primer run de GitHub Actions y su artefacto tras publicar el workflow.
+## Seguimiento de la tarea 3.2
+
+La [primera ejecución de GitHub Actions](https://github.com/eduardoandr3s/invoice-bridge-by-es/actions/runs/52861395647) de `f04f53e` finalizó correctamente. El artefacto `resultados-1` confirma 21 pruebas de Surefire y 5 de Failsafe sin errores, fallos ni omisiones.
