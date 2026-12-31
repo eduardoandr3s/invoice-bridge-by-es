@@ -68,6 +68,13 @@ class ArchitectureTest {
     }
 
     @Test
+    void onlyIntegrationsCallsProvidersOverHttp() {
+        noClasses().that().resideOutsideOfPackage(ROOT + "integrations.internal..")
+                .should().dependOnClassesThat().resideInAPackage("java.net.http..")
+                .check(production);
+    }
+
+    @Test
     void controllersDelegatePersistence() {
         noClasses().that().areAnnotatedWith(RestController.class)
                 .should().dependOnClassesThat().areAssignableTo(Repository.class)

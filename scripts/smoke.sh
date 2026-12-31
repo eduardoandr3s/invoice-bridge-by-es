@@ -7,7 +7,11 @@ export ADMIN_SECRET=$(openssl rand -hex 24)
 export READER_SECRET=$(openssl rand -hex 24)
 export PLATFORM_SECRET=$(openssl rand -hex 24)
 export DB_PASSWORD=$(openssl rand -hex 24)
-trap 'docker compose down -v' EXIT
+export DELIVERY_MODE=http
+export PROVIDER_SUCCESS_TOKEN=$(openssl rand -hex 24)
+export PROVIDER_FAIL_TOKEN=$(openssl rand -hex 24)
+export PROVIDER_RECOVER_TOKEN=$(openssl rand -hex 24)
+trap 'docker compose down -v -t 3' EXIT
 docker compose up --build -d
 base=http://127.0.0.1:8080/api
 for i in {1..120}; do
@@ -92,3 +96,56 @@ data=json.load(sys.stdin)
 assert [line["amount"] for line in data["lines"]] == [21.78, 0.06]
 assert data["totals"] == {"gross":20.05,"discount":2,"net":18.05,"tax":3.79,"amount":21.84}
 print("Desglose verificado, total EUR", data["amount"])'
+
+# Cada simulador guarda sus recibos. Deben coincidir con los que confirmó la API.
+receipts() {
+    docker compose exec -T "provider-$1" python -I -c '
+import sqlite3
+for row in sqlite3.connect("/data/receipts.db").execute("select key, receipt_id from receipt order by key"):
+    print("|".join(row))'
+}
+confirmed() {
+    docker compose exec -T db psql -U bridge -d bridge -Atc \
+        "select idempotency_key, receipt_id from delivery where status='SENT' and gateway='HTTP' and provider='$1' order by idempotency_key::text"
+}
+check_receipts() {
+    local alias=$1 expected=$2 remote
+    remote=$(receipts "$alias")
+    [[ "$remote" == "$(confirmed "${alias^^}")" ]] || { echo "Los recibos de $alias no coinciden" >&2; return 1; }
+    [[ $(grep -c . <<<"$remote" || true) == "$expected" ]] || { echo "Recuento inesperado en $alias" >&2; return 1; }
+}
+expect_invoice() {
+    authorized "$reader" "$base/invoices/$1" | python3 -c '
+import json,sys
+data=json.load(sys.stdin)
+assert [data["status"], str(data["attempts"])] == sys.argv[1:], data' "$2" "$3"
+}
+check_receipts success 1
+check_receipts recover 1
+check_receipts fail 0
+
+# La caída de FAIL no afecta a SUCCESS y permite reenviar la factura por otro proveedor.
+docker compose stop provider-fail
+post_json invoices/3/send '{"provider":"FAIL"}'
+expect_invoice 3 FAILED 3
+post_json invoices/3/send '{"provider":"SUCCESS"}'
+expect_invoice 3 SENT 4
+check_receipts success 2
+
+# Respuesta perdida: el proveedor conserva su recibo, pero la API no llegó a confirmarlo.
+post_json invoices '{"customerId":1,"number":"F-004","amount":10}'
+post_json invoices/4/send '{"provider":"SUCCESS"}'
+docker compose exec -T db psql -q -v ON_ERROR_STOP=1 -U bridge -d bridge <<'SQL'
+update delivery set status='ACTIVE', active_invoice_id=invoice_id, receipt_id=null, lease_until=now()
+where invoice_id=4;
+update invoice set status='PENDING' where id=4;
+SQL
+docker compose restart provider-success
+docker compose up -d --wait --no-recreate provider-success
+status=$(authorized "$admin" -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d '{"provider":"RECOVER"}' "$base/invoices/4/send" 2>/dev/null || true)
+[[ "$status" == 409 ]] || { echo "Se esperaba 409 al cambiar de proveedor: $status" >&2; exit 1; }
+post_json invoices/4/send '{"provider":"SUCCESS"}'
+expect_invoice 4 SENT 2
+check_receipts success 3
+echo "Entrega HTTP verificada con recibos conciliados"

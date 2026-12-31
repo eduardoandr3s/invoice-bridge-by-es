@@ -490,7 +490,7 @@
     },
     "/api/invoices/{id}/send" : {
       "post" : {
-        "description" : "Requiere ADMIN. SUCCESS entrega al primer intento, RECOVER al segundo y FAIL agota tres. El resultado SENT o FAILED se devuelve con 200. Tras FAILED se puede volver a enviar.",
+        "description" : "Requiere ADMIN. SUCCESS entrega al primer intento, RECOVER al segundo y FAIL agota tres. El resultado SENT o FAILED se devuelve con 200. Tras FAILED se puede volver a enviar. Si el proveedor pudo aceptar la entrega sin confirmarla, solo se admite el mismo proveedor hasta conciliarla.",
         "operationId" : "sendInvoice",
         "parameters" : [ {
           "in" : "path",
@@ -581,7 +581,7 @@
                 }
               }
             },
-            "description" : "Factura ya enviada"
+            "description" : "Factura ya enviada, envío en curso o pendiente de conciliar con otro proveedor"
           },
           "415" : {
             "description" : "Se requiere Content-Type: application/json"

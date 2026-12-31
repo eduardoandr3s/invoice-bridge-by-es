@@ -2,43 +2,33 @@ package es.invoicebridge.invoices.internal;
 
 import es.invoicebridge.integrations.api.DeliveryGateway;
 import es.invoicebridge.integrations.api.Provider;
-import es.invoicebridge.operations.api.OperationLog;
-import es.invoicebridge.security.api.CompanyAccess;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.server.ResponseStatusException;
 
-import static org.springframework.http.HttpStatus.*;
-
+/** Coordina hasta tres intentos sin mantener una transacción abierta durante la llamada al proveedor. */
 @Service
 class DeliveryService {
-    private final InvoiceRepository invoices;
-    private final CompanyAccess access;
-    private final OperationLog operations;
+    private static final int MAX_ATTEMPTS = 3;
+
+    private final DeliveryLedger ledger;
     private final DeliveryGateway gateway;
 
-    DeliveryService(CompanyAccess access, InvoiceRepository invoices, OperationLog operations, DeliveryGateway gateway) {
-        this.access = access;
-        this.invoices = invoices;
-        this.operations = operations;
+    DeliveryService(DeliveryLedger ledger, DeliveryGateway gateway) {
+        if (ledger.lease().compareTo(gateway.timeout()) <= 0) {
+            throw new IllegalStateException("bridge.delivery.lease debe superar el plazo de un intento");
+        }
+        this.ledger = ledger;
         this.gateway = gateway;
     }
 
-    @Transactional
-    public InvoiceView send(long id, Provider provider) {
-        var invoice = invoices.findForSendingByIdAndCompanyIdIn(id, access.administered())
-                .orElseThrow(() -> new ResponseStatusException(
-                        invoices.existsByIdAndCompanyIdIn(id, access.companies()) ? FORBIDDEN : NOT_FOUND));
-        if ("SENT".equals(invoice.status)) {
-            throw new ResponseStatusException(CONFLICT, "Factura ya enviada");
+    InvoiceView send(long id, Provider provider) {
+        var reservation = ledger.reserve(id, provider, gateway.mode());
+        for (int attempt = 1; ; attempt++) {
+            var result = gateway.deliver(reservation.attempt(attempt));
+            boolean last = !result.retryable() || attempt == MAX_ATTEMPTS;
+            var invoice = ledger.record(reservation, result, last);
+            if (last) {
+                return invoice;
+            }
         }
-        for (int attempt = 1; attempt <= 3; attempt++) {
-            invoice.attempts++;
-            boolean sent = gateway.deliver(provider, attempt);
-            invoice.status = sent ? "SENT" : "FAILED";
-            operations.record(invoice.companyId, "SEND_" + provider + "_" + invoice.status, id);
-            if (sent) break;
-        }
-        return InvoiceView.from(invoice);
     }
 }

@@ -36,7 +36,7 @@ final class ApiResponses {
                 responses.addApiResponse("409", problem("Número de factura repetido en la empresa"));
                 responses.addApiResponse("413", problem("Cuerpo superior a 256 KiB"));
             }
-            case "sendInvoice" -> responses.addApiResponse("409", problem("Factura ya enviada"));
+            case "sendInvoice" -> responses.addApiResponse("409", problem("Factura ya enviada, envío en curso o pendiente de conciliar con otro proveedor"));
         }
     }
 

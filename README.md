@@ -1,6 +1,6 @@
 # InvoiceBridge
 
-Backend de portfolio para registrar empresas, clientes y facturas, simular la entrega a un proveedor y consultar el historial de intentos. Usa Java 21, Spring Boot 4.1.1, Spring Data JPA, Spring Security, Flyway y PostgreSQL 17.
+Backend de portfolio para registrar empresas, clientes y facturas, simular la entrega a proveedores independientes y consultar el historial de intentos. Usa Java 21, Spring Boot 4.1.1, Spring Data JPA, Spring Security, Flyway y PostgreSQL 17.
 
 ## Arranque local
 
@@ -11,7 +11,8 @@ Genera una vez los secretos que falten desde la raíz. Si vienes de Basic, conse
 ```bash
 (
   umask 077
-  for key in DB_PASSWORD PLATFORM_SECRET ADMIN_SECRET READER_SECRET; do
+  for key in DB_PASSWORD PLATFORM_SECRET ADMIN_SECRET READER_SECRET \
+    PROVIDER_SUCCESS_TOKEN PROVIDER_FAIL_TOKEN PROVIDER_RECOVER_TOKEN; do
     if ! grep -qs "^${key}=" .env; then
       echo "$key=$(openssl rand -hex 24)" >> .env
     fi
@@ -65,7 +66,47 @@ La factura pasa de `PENDING` a `SENT` tras dos intentos. El historial incluye la
 
 Los importes son positivos en EUR con hasta dos decimales. El número es único por empresa. Las altas devuelven 201. Un dato inválido devuelve 400, una referencia inexistente 404 y un número duplicado o reenvío de una factura enviada 409.
 
-El simulador admite `SUCCESS` (éxito inmediato), `RECOVER` (éxito al segundo intento) y `FAIL` (tres fallos). El POST de envío devuelve 200 con el resultado del procesamiento. Comprueba el campo `status` para saber si hubo entrega. Tras `FAILED` se puede volver a solicitar el envío. El bloqueo de fila serializa peticiones simultáneas sobre la misma factura.
+Los proveedores simulados son `SUCCESS` (éxito inmediato), `RECOVER` (éxito al segundo intento) y `FAIL` (tres fallos). El POST de envío devuelve 200 con el resultado del procesamiento. Comprueba el campo `status` para saber si hubo entrega. Tras `FAILED` se puede volver a solicitar el envío. Una reserva por factura impide envíos simultáneos y la segunda petición recibe 409.
+
+## Entrega HTTP
+
+Compose inicia tres instancias de [simulator](simulator/provider.py), una por alias, con credencial, volumen y red interna propios y sin puertos publicados. La API envía a cada una `POST /deliveries` con la cabecera `Idempotency-Key` y este documento.
+
+```json
+{"invoiceId":"0b0f9a52-4a55-4d5c-9d5e-3c1f0a3f6a10","number":"F-001","amount":42.75,"currency":"EUR"}
+```
+
+`invoiceId` es un identificador aleatorio de la entrega, distinto del ID de la API. Una aceptación devuelve 201 con `receiptId`. Repetir la clave con el mismo contenido devuelve 200 con el recibo original y cambiar el contenido devuelve 409.
+
+| Propiedad | Valor predeterminado | Uso |
+| --- | --- | --- |
+| `bridge.delivery.mode` o `DELIVERY_MODE` | `local`, `http` en Compose | `local` resuelve en memoria y sirve para pruebas rápidas |
+| `bridge.delivery.lease` | `30s` | Duración de la reserva. Debe superar el plazo de un intento |
+| `bridge.delivery.http.connect-timeout` | `1s` | Plazo de conexión |
+| `bridge.delivery.http.response-timeout` | `3s` | Plazo adicional para recibir la respuesta completa |
+| `bridge.delivery.http.max-response-size` | `64KB` | Tamaño máximo de una aceptación |
+| `bridge.delivery.http.allow-plaintext` | `false`, `true` en Compose | Permite destinos sin TLS en una red aislada |
+| `bridge.delivery.http.providers.<alias>.url` y `.token` | Sin valor | Destino y credencial, obligatorios para los tres alias |
+
+Cada solicitud hace hasta tres intentos inmediatos ante fallos de conexión, timeouts, 408, 429 y 5xx. Otros 4xx y las redirecciones terminan el envío sin reintentos. Cada intento se guarda con su auditoría antes de iniciar el siguiente.
+
+### Conciliar un envío incierto
+
+Tras un timeout, una conexión cortada, un 409 del proveedor o una respuesta ilegible, el proveedor pudo aceptar la factura. El envío termina en `FAILED` y el historial muestra `SEND_<alias>_UNCERTAIN`. Vuelve a enviarla al mismo proveedor para recuperar el recibo original con la misma clave. Otro proveedor devuelve 409 hasta entonces. Si la API se detiene durante un envío, espera a que venza la reserva y repite la solicitud.
+
+Antes de cambiar `DELIVERY_MODE`, comprueba que no quedan entregas activas. Las pendientes solo pueden continuar en el modo en que se iniciaron.
+
+```bash
+docker compose exec db psql -U bridge -d bridge -c \
+  "select id, invoice_id, provider, gateway, idempotency_key, lease_until from delivery where status='ACTIVE'"
+```
+
+Si el proveedor confirma que no existe recibo para una clave y no va a aceptarla, un operador puede cerrar esa entrega para permitir otro proveedor. Hazlo solo con la reserva vencida y sustituye `<id>` por el de la entrega.
+
+```sql
+update delivery set status='FAILED', active_invoice_id=null, uncertain=false, lease_until=null
+where id=<id> and status='ACTIVE' and (lease_until is null or lease_until < now());
+```
 
 ## Facturas con líneas
 
@@ -148,20 +189,20 @@ La verificación compara el JSON con la referencia, contrasta los métodos y rut
 
 - Con JDK 21, ejecuta `./mvnw test` para las pruebas rápidas de Surefire con JUnit, Mockito, ArchUnit y MockMvc sobre H2. No requieren Docker.
 - Con JDK 21 y Docker en marcha, ejecuta `./mvnw verify`. Además de las pruebas rápidas, Failsafe ejecuta las clases `*IT` con Testcontainers y PostgreSQL 17. Usa puertos dinámicos y credenciales temporales, sin depender de Compose ni de un archivo `.env`.
-- Con Docker, Bash, OpenSSL, curl, Python 3 y los puertos 8080 y 8180 libres, ejecuta `./scripts/smoke.sh`. Crea un proyecto Compose temporal y elimina sus contenedores y volumen al salir.
+- Con Docker, Bash, OpenSSL, curl, Python 3 y los puertos 8080 y 8180 libres, ejecuta `./scripts/smoke.sh`. Crea un proyecto Compose temporal en modo HTTP, compara los recibos de cada simulador con los confirmados por la API y elimina sus contenedores y volúmenes al salir.
 - El cambio [invoice-mvp](openspec/changes/archive/2026-12-31-invoice-mvp/proposal.md) contiene la propuesta, el diseño, los requisitos y las tareas. Valida la [especificación vigente](openspec/specs/billing/spec.md) con `openspec validate billing --type spec --strict`. Para otra funcionalidad usa `openspec new change nombre-del-cambio`.
 
 ### Integración continua
 
 El [workflow de verificación](.github/workflows/verify.yml) ejecuta `./mvnw -B verify` con Temurin 21 en cada pull request y push a `main`. Solo los pushes a `main` usan la caché Maven. El artefacto `resultados-*` conserva durante siete días un resumen por clase, sin propiedades del entorno, trazas ni mensajes de error. Para generarlo localmente usa `python3 -I scripts/test-summary.py`.
 
-La suite comprueba la instalación limpia de Flyway, la conservación de datos desde V1, la unicidad por empresa, la reversión de intentos y la exclusión de envíos simultáneos. Cada clase inicia PostgreSQL en un contenedor nuevo. El Dockerfile ejecuta `package`, que termina antes de la fase de integración y permite construir la imagen sin acceso al motor Docker desde el contenedor.
+La suite comprueba la instalación limpia de Flyway, la conservación de datos desde V1, la unicidad por empresa, la reversión de intentos, la exclusión de envíos simultáneos y la entrega HTTP contra el simulador real. Cada clase inicia PostgreSQL en un contenedor nuevo. El Dockerfile ejecuta `package`, que termina antes de la fase de integración y permite construir la imagen sin acceso al motor Docker desde el contenedor.
 
-Si falla la verificación, revisa `target/surefire-reports` y `target/failsafe-reports`. Comprueba con `docker info` que el usuario puede acceder al motor y que se pueden descargar las imágenes de PostgreSQL y Testcontainers. Si Failsafe no encuentra pruebas, revisa el sufijo `IT` de las clases bajo `src/test/java`. La ausencia de pruebas de integración provoca un fallo de la verificación.
+Si falla la verificación, revisa `target/surefire-reports` y `target/failsafe-reports`. Comprueba con `docker info` que el usuario puede acceder al motor y que se pueden descargar las imágenes de PostgreSQL, Python y Testcontainers. Si Failsafe no encuentra pruebas, revisa el sufijo `IT` de las clases bajo `src/test/java`. La ausencia de pruebas de integración provoca un fallo de la verificación.
 
 ## Alcance
 
-Los listados carecen de paginación. Consulta [Seguridad](SECURITY.md) antes de exponer la API. El proyecto usa datos de demostración y proveedores locales simulados. Quedan fuera las reglas fiscales específicas de cada país, los pagos y la emisión oficial.
+Los listados carecen de paginación. Consulta [Seguridad](SECURITY.md) antes de exponer la API. El proyecto usa datos de demostración y proveedores simulados. Quedan fuera las reglas fiscales específicas de cada país, los pagos y la emisión oficial.
 
 ## Arquitectura modular
 
@@ -172,10 +213,10 @@ InvoiceBridge se despliega como un único JAR y utiliza una base de datos. Cada 
 | `companies` | `CompanyDirectory` comprueba la existencia de una empresa | operations, security |
 | `customers` | `CustomerDirectory` resuelve el cliente y su empresa | companies, operations, security |
 | `invoices` | La creación y el envío se exponen por HTTP | customers, integrations, operations, security |
-| `integrations` | `DeliveryGateway` ejecuta un intento del proveedor indicado | Ninguna |
+| `integrations` | `DeliveryGateway` ejecuta un intento y clasifica el resultado, en memoria o por HTTP | Ninguna |
 | `operations` | `OperationLog` registra una acción del usuario autenticado | security |
 | `security` | `CompanyAccess` resuelve el sujeto y sus permisos | Ninguna |
 
-El paquete `security` valida JWT y resuelve las membresías y `web` traduce conflictos de integridad a HTTP 409. Los servicios abren la transacción de escritura. El registro de operaciones requiere esa misma transacción, de modo que un error al guardar el historial revierte el cambio. Un fallo simulado del proveedor sí se guarda, junto con cada intento realizado.
+El paquete `security` valida JWT y resuelve las membresías y `web` traduce conflictos de integridad a HTTP 409. Los servicios abren la transacción de escritura. El registro de operaciones requiere esa misma transacción, de modo que un error al guardar el historial revierte el cambio. El envío reserva la entrega y registra cada intento en transacciones separadas de la llamada al proveedor. Los fallos del proveedor también se guardan.
 
 [ArchitectureTest](src/test/java/es/invoicebridge/ArchitectureTest.java) verifica los límites de los módulos y la ausencia de ciclos con ArchUnit. La prueba de Docker también lanza dos envíos simultáneos de una misma factura en PostgreSQL y comprueba que solo uno se registra como entregado.

@@ -1,3 +1,15 @@
+x-provider: &provider
+  build: ./simulator
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  mem_limit: 128m
+  healthcheck:
+    test: ["CMD", "python", "-Ic", "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()"]
+    interval: 2s
+    timeout: 3s
+    retries: 10
 services:
   db:
     image: postgres:17-alpine
@@ -35,5 +47,49 @@ services:
       DB_PASSWORD: ${DB_PASSWORD}
       OIDC_ISSUER: http://127.0.0.1:8180/realms/bridge
       OIDC_JWKS_URI: http://keycloak:8080/realms/bridge/protocol/openid-connect/certs
+      DELIVERY_MODE: ${DELIVERY_MODE:-http}
+      # HTTP sin TLS solo dentro de las redes internas de los simuladores.
+      BRIDGE_DELIVERY_HTTP_ALLOWPLAINTEXT: "true"
+      BRIDGE_DELIVERY_HTTP_PROVIDERS_SUCCESS_URL: http://provider-success:8080/deliveries
+      BRIDGE_DELIVERY_HTTP_PROVIDERS_SUCCESS_TOKEN: ${PROVIDER_SUCCESS_TOKEN:?Define PROVIDER_SUCCESS_TOKEN}
+      BRIDGE_DELIVERY_HTTP_PROVIDERS_FAIL_URL: http://provider-fail:8080/deliveries
+      BRIDGE_DELIVERY_HTTP_PROVIDERS_FAIL_TOKEN: ${PROVIDER_FAIL_TOKEN:?Define PROVIDER_FAIL_TOKEN}
+      BRIDGE_DELIVERY_HTTP_PROVIDERS_RECOVER_URL: http://provider-recover:8080/deliveries
+      BRIDGE_DELIVERY_HTTP_PROVIDERS_RECOVER_TOKEN: ${PROVIDER_RECOVER_TOKEN:?Define PROVIDER_RECOVER_TOKEN}
+    networks: [default, provider-success, provider-fail, provider-recover]
+  provider-success:
+    <<: *provider
+    networks: [provider-success]
+    environment:
+      MODE: SUCCESS
+      TOKEN: ${PROVIDER_SUCCESS_TOKEN}
+    volumes:
+      - receipts-success:/data
+  provider-fail:
+    <<: *provider
+    networks: [provider-fail]
+    environment:
+      MODE: FAIL
+      TOKEN: ${PROVIDER_FAIL_TOKEN}
+    volumes:
+      - receipts-fail:/data
+  provider-recover:
+    <<: *provider
+    networks: [provider-recover]
+    environment:
+      MODE: RECOVER
+      TOKEN: ${PROVIDER_RECOVER_TOKEN}
+    volumes:
+      - receipts-recover:/data
+networks:
+  provider-success:
+    internal: true
+  provider-fail:
+    internal: true
+  provider-recover:
+    internal: true
 volumes:
   data:
+  receipts-success:
+  receipts-fail:
+  receipts-recover:

@@ -75,7 +75,8 @@ class InvoiceController {
 
     @Operation(operationId = "sendInvoice", summary = "Enviar al proveedor simulado",
             description = "Requiere ADMIN. SUCCESS entrega al primer intento, RECOVER al segundo y FAIL agota tres. "
-                    + "El resultado SENT o FAILED se devuelve con 200. Tras FAILED se puede volver a enviar.")
+                    + "El resultado SENT o FAILED se devuelve con 200. Tras FAILED se puede volver a enviar. "
+                    + "Si el proveedor pudo aceptar la entrega sin confirmarla, solo se admite el mismo proveedor hasta conciliarla.")
     @PostMapping("/{id}/send")
     InvoiceView send(@PathVariable long id, @Valid @RequestBody Send input) {
         return delivery.send(id, input.provider());

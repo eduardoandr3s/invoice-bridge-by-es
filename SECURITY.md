@@ -43,15 +43,34 @@ Fuera de `local`, el documento, la configuración, los alias y los recursos de S
 
 La referencia `docs/openapi.json` forma parte del repositorio. Revisa sus cambios antes de publicarlos. Usa ejemplos sintéticos y excluye identificadores reales de clientes, credenciales, servidores privados y campos internos de persistencia.
 
+## Entrega por HTTP
+
+Con `bridge.delivery.mode=http` el cliente solo elige un alias. El destino y la credencial de cada alias se fijan en la configuración del servidor. Los permisos sobre la empresa se comprueban antes de reservar la entrega y al registrar cada intento. Un lector recibe 403 y una identidad ajena a la empresa 404, sin llamada al proveedor. El motivo de un 409 puede nombrar el proveedor y el modo pendientes y solo lo recibe quien administra la empresa.
+
+Cada petición lleva la credencial del alias, la clave de idempotencia, un identificador aleatorio, el número de factura, el importe y la moneda. No incluye el JWT, el ID interno ni datos del cliente. El número es texto libre y llega a cada proveedor que se use, por lo que permite relacionar la factura entre ellos. Evita incluir en él datos personales.
+
+El adaptador no sigue redirecciones ni usa proxies. Cada intento tiene un plazo total que incluye la lectura del cuerpo. Solo se leen las respuestas 200 y 201, hasta 64 KiB con el valor predeterminado. El recibo admite de 1 a 100 letras ASCII, dígitos, guiones y guiones bajos. El resto del contenido remoto se descarta. Los registros de la entrega contienen el alias, el intento, el resultado y el código HTTP o el tipo de error.
+
+El modo HTTP no arranca si falta un destino o una credencial, si la URL incluye usuario, consulta o fragmento, o si usa HTTP sin `allow-plaintext`. Los errores identifican el alias sin repetir la URL ni la credencial. Asigna una credencial distinta a cada alias y reinicia la aplicación para cambiarla. Con HTTPS, la identidad del proveedor se comprueba con las autoridades de confianza de la JVM. `allow-plaintext` afecta a todos los alias y expone la credencial y la factura a quien observe la red. Resérvalo para redes aisladas.
+
+La API confía en la respuesta del proveedor. Un recibo con formato válido marca la factura como enviada. Un fallo de conexión, una redirección, un 4xx distinto de 409 o un 503 se interpretan como falta de aceptación y permiten elegir otro proveedor, de modo que un proveedor que acepte y responda con error puede provocar una entrega doble. Tras un timeout, una conexión cortada, un 409, otro 5xx o una respuesta 2xx sin recibo válido, la entrega queda incierta y solo admite el mismo proveedor y modo.
+
+La corrección manual de una entrega incierta, descrita en el README, actúa directamente sobre la base. Queda fuera de los permisos y del historial de la API. Restríngela a operadores autorizados, confirma antes con el proveedor que no existe recibo para la clave y deja constancia por separado.
+
 ## Límites de la demostración
 
 En Compose, el emisor es `http://127.0.0.1:8180/realms/bridge` y la API obtiene las claves por la red interna. El tráfico HTTP sin cifrar exige confiar en el host y los contenedores de esa red. Los clientes `platform`, `admin` y `reader` usan `client_credentials`. El sujeto identifica la cuenta de servicio. Quienes compartan su secreto tendrán el mismo actor en la auditoría. Keycloak no tiene volumen persistente en esta configuración. Al recrearlo, las claves y los sujetos pueden cambiar. Para usuarios reales usa identidades individuales y un emisor persistente.
 
 Los dos últimos clientes tienen acceso preasignado a la empresa 1. Usa una base de demostración aislada y vacía. Con un volumen reutilizado podrían acceder a datos preexistentes y una empresa nueva podría tener otro ID. No asignes permisos sobre IDs futuros fuera de este ejemplo.
 
+Los proveedores simulados reciben HTTP sin cifrar. Cada uno comparte con la API una red interna propia sin puertos publicados. Cada uno exige su propia credencial y se ejecuta sin root, sin capacidades de Linux y con el sistema de archivos de solo lectura, salvo el volumen de recibos. El simulador sirve para pruebas y no sustituye la validación de un proveedor real.
+
 ## Riesgos pendientes y operación
 
-- Usa el emisor local solo con datos sintéticos en un entorno aislado. Mantén secretos y tokens fuera de Git, informes y capturas. Protege `.env` con permisos 600 y revisa su origen antes de ejecutar `source .env`, que interpreta su contenido como código de shell. Los usuarios con acceso a Docker pueden leer las variables de los contenedores. Excluye localhost de cualquier proxy y evita imprimir la salida de `scripts/token.sh`. No habilites trazas de cabeceras, cuerpos, parámetros SQL ni `set -x` en los scripts. Revisa también los registros de proxies y del proveedor.
+- Usa el emisor local solo con datos sintéticos en un entorno aislado. Mantén secretos y tokens fuera de Git, informes y capturas. Protege `.env` con permisos 600 y revisa su origen antes de ejecutar `source .env`, que interpreta su contenido como código de shell. Los usuarios con acceso a Docker pueden leer las variables de los contenedores. Excluye localhost de cualquier proxy y evita imprimir la salida de `scripts/token.sh`. No habilites trazas de cabeceras, cuerpos, parámetros SQL ni `set -x` en los scripts. La propiedad `jdk.httpclient.HttpClient.log` puede escribir las credenciales de los proveedores. Revisa también los registros de proxies y del proveedor.
 - Los permisos se evalúan con la información del token. Revocar una membresía puede tardar hasta su vencimiento en surtir efecto. Usa tokens breves, por ejemplo de cinco minutos, y sincroniza los relojes. Prueba la rotación de claves con solapamiento y supervisa la disponibilidad del emisor.
 - Los filtros de empresa se aplican en la aplicación. El acceso directo a la base, las copias de seguridad y las consultas nuevas requieren controles propios. Restringe las cuentas de base de datos y comprueba el aislamiento de cada nueva ruta con dos empresas.
 - Antes de usar datos reales, aplica límites de peticiones y tamaño de cabeceras, restringe los intentos de autenticación en el proveedor y define la retención del historial.
+- El modo de entrega predeterminado es `local`. Marca facturas como enviadas sin contactar con ningún proveedor. Comprueba `DELIVERY_MODE` antes de desplegar.
+- Un envío HTTP retiene su hilo hasta 12 s con los plazos predeterminados y no hay límite de envíos simultáneos por empresa. Muchos envíos a un proveedor lento pueden agotar los hilos y afectar a otras empresas. Limita la concurrencia en la entrada HTTP.
+- Un proveedor hostil puede dejar conexiones abiertas en la API si responde con cabeceras excesivas. Se reprodujo con el cliente HTTP de Java 21.0.12.1. Supervisa los descriptores abiertos y conecta solo proveedores de confianza.

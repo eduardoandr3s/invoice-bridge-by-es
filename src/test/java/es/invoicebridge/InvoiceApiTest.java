@@ -1,7 +1,9 @@
 package es.invoicebridge;
 
+import java.time.OffsetDateTime;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -86,7 +88,7 @@ class InvoiceApiTest {
     }
 
     @Test
-    void rollsBackFirstAttemptAndInvoiceChangesWhenSecondOperationFails() throws Exception {
+    void keepsRecordedAttemptsAndRecoversTheDeliveryWhenItsConfirmationFails() throws Exception {
         long customer = customer(company("Atomic"), "atomic");
         long id = create("/api/invoices", invoice(customer, "ATOMIC-1", "25.00"));
         jdbc.execute("alter table operation add constraint reject_recovery_log check "
@@ -96,22 +98,30 @@ class InvoiceApiTest {
                     .andExpect(status().isConflict());
             mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.reader()))
                     .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.attempts").value(0))
+                    .andExpect(jsonPath("$.attempts").value(1))
                     .andExpect(jsonPath("$.status").value("PENDING"));
-            assertThat(jdbc.queryForObject(
-                    "select count(*) from operation where resource_id = ? and action like 'SEND%'",
-                    Long.class, id)).isZero();
+            assertThat(jdbc.queryForList(
+                    "select action from operation where resource_id = ? and action like 'SEND%'",
+                    String.class, id)).containsExactly("SEND_RECOVER_FAILED");
         } finally {
             jdbc.execute("alter table operation drop constraint reject_recovery_log");
         }
+        // La reserva sigue vigente hasta caducar, igual que si el proceso hubiera caído antes de confirmar.
+        String key = "select idempotency_key from delivery where invoice_id = ? and status = 'ACTIVE'";
+        var original = jdbc.queryForObject(key, UUID.class, id);
+        mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
+                .andExpect(status().isConflict());
+        assertThat(jdbc.update("update delivery set lease_until = ? where invoice_id = ? and lease_until is not null",
+                OffsetDateTime.now().minusSeconds(1), id)).isEqualTo(1);
         mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.attempts").value(2))
+                .andExpect(jsonPath("$.attempts").value(3))
                 .andExpect(jsonPath("$.status").value("SENT"));
+        assertThat(jdbc.queryForObject(key.replace("ACTIVE", "SENT"), UUID.class, id)).isEqualTo(original);
         mvc.perform(get("/api/operations").header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.resourceId == " + id +
-                        " && @.action == 'SEND_RECOVER_FAILED')].id", hasSize(1)))
+                        " && @.action == 'SEND_RECOVER_FAILED')].id", hasSize(2)))
                 .andExpect(jsonPath("$[?(@.resourceId == " + id +
                         " && @.action == 'SEND_RECOVER_SENT')].createdAt", hasSize(1)));
     }

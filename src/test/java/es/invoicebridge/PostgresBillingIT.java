@@ -2,6 +2,7 @@ package es.invoicebridge;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.flywaydb.core.Flyway;
@@ -107,18 +108,31 @@ class PostgresBillingIT extends PostgresTestSupport {
     }
 
     @Test
-    void rollsBackBothAttemptsWhenRecordingRecoveryFails() throws Exception {
+    void keepsTheFirstAttemptAndRecoversOnceTheLeaseExpiresWhenConfirmationFails() throws Exception {
         long id = create(invoice(customer(company("Rollback"), "rollback")));
         jdbc.execute("alter table operation add constraint reject_recovery check "
                 + "(resource_id <> " + id + " or action <> 'SEND_RECOVER_SENT')");
         try {
             mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
                     .andExpect(status().isConflict());
-            assertInvoice(id, "PENDING", 0);
-            assertThat(deliveryActions(id)).isEmpty();
+            assertInvoice(id, "PENDING", 1);
+            assertThat(deliveryActions(id)).containsExactly("SEND_RECOVER_FAILED");
         } finally {
             jdbc.execute("alter table operation drop constraint reject_recovery");
         }
+        // La confirmación fallida deja la reserva vigente. Otro envío espera a que caduque y conserva la clave.
+        String key = "select idempotency_key from delivery where invoice_id = ? and status = ?";
+        var original = jdbc.queryForObject(key, UUID.class, id, "ACTIVE");
+        assertThat(send(id, "RECOVER")).isEqualTo(409);
+        assertInvoice(id, "PENDING", 1);
+        assertThat(jdbc.update("update delivery set lease_until = now() - interval '1 second' "
+                + "where invoice_id = ? and lease_until > now()", id)).isEqualTo(1);
+        assertThat(send(id, "SUCCESS")).isEqualTo(409);
+        assertThat(send(id, "RECOVER")).isEqualTo(200);
+        assertInvoice(id, "SENT", 3);
+        assertThat(deliveryActions(id))
+                .containsExactly("SEND_RECOVER_FAILED", "SEND_RECOVER_FAILED", "SEND_RECOVER_SENT");
+        assertThat(jdbc.queryForObject(key, UUID.class, id, "SENT")).isEqualTo(original);
     }
 
     @Test
@@ -135,8 +149,8 @@ class PostgresBillingIT extends PostgresTestSupport {
                         .andReturn().getResponse().getStatus());
                 await().atMost(Duration.ofSeconds(5)).until(reader::isDone);
                 assertThat(reader.resultNow()).isEqualTo(403);
-                var first = workers.submit(() -> send(id));
-                var second = workers.submit(() -> send(id));
+                var first = workers.submit(() -> send(id, "SUCCESS"));
+                var second = workers.submit(() -> send(id, "SUCCESS"));
                 await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
                         assertThat(jdbc.queryForObject("""
                                 select count(*) from pg_stat_activity
@@ -150,10 +164,11 @@ class PostgresBillingIT extends PostgresTestSupport {
         }
         assertInvoice(id, "SENT", 1);
         assertThat(deliveryActions(id)).containsExactly("SEND_SUCCESS_SENT");
+        assertThat(jdbc.queryForObject("select count(*) from delivery where invoice_id = ?", Long.class, id)).isEqualTo(1L);
     }
 
-    private int send(long id) throws Exception {
-        return mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"SUCCESS\"}"))
+    private int send(long id, String provider) throws Exception {
+        return mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"" + provider + "\"}"))
                 .andReturn().getResponse().getStatus();
     }
 
@@ -163,7 +178,7 @@ class PostgresBillingIT extends PostgresTestSupport {
     }
 
     private List<String> deliveryActions(long id) {
-        return jdbc.queryForList("select action from operation where resource_id = ? and action like 'SEND%'",
+        return jdbc.queryForList("select action from operation where resource_id = ? and action like 'SEND%' order by id",
                 String.class, id);
     }
 
