@@ -9,6 +9,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
@@ -23,9 +25,10 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest
-@AutoConfigureMockMvc
+@AutoConfigureMockMvc(print = MockMvcPrint.NONE)
+@Import(JwtIssuer.class)
 class PostgresBillingIT extends PostgresTestSupport {
-    private static final String ADMIN = "Basic " + HttpHeaders.encodeBasicAuth("admin", "test-admin-password", null);
+    private final JwtIssuer.Accounts accounts = new JwtIssuer.Accounts();
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper mapper;
@@ -78,6 +81,13 @@ class PostgresBillingIT extends PostgresTestSupport {
             var requests = transactions.execute(tx -> {
                 // Retener la fila hasta observar las dos conexiones esperando el bloqueo.
                 jdbc.queryForObject("select id from invoice where id = ? for update", Long.class, id);
+                // Un lector debe recibir 403 sin esperar a que el administrador libere la fila.
+                var reader = workers.submit(() -> mvc.perform(post("/api/invoices/" + id + "/send")
+                                .header(HttpHeaders.AUTHORIZATION, accounts.reader())
+                                .contentType(APPLICATION_JSON).content("{\"provider\":\"SUCCESS\"}"))
+                        .andReturn().getResponse().getStatus());
+                await().atMost(Duration.ofSeconds(5)).until(reader::isDone);
+                assertThat(reader.resultNow()).isEqualTo(403);
                 var first = workers.submit(() -> send(id));
                 var second = workers.submit(() -> send(id));
                 await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
@@ -111,7 +121,9 @@ class PostgresBillingIT extends PostgresTestSupport {
     }
 
     private long company(String name) throws Exception {
-        return create(write("/api/companies", "{\"name\":\"" + name + "\"}"));
+        long id = create(write("/api/companies", "{\"name\":\"" + name + "\"}"));
+        accounts.include(id);
+        return id;
     }
 
     private long customer(long company, String name) throws Exception {
@@ -132,6 +144,6 @@ class PostgresBillingIT extends PostgresTestSupport {
     }
 
     private MockHttpServletRequestBuilder write(String path, String json) {
-        return post(path).header(HttpHeaders.AUTHORIZATION, ADMIN).contentType(APPLICATION_JSON).content(json);
+        return post(path).header(HttpHeaders.AUTHORIZATION, accounts.admin()).contentType(APPLICATION_JSON).content(json);
     }
 }

@@ -12,6 +12,17 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4.7
+    command: ["start-dev", "--import-realm"]
+    ports:
+      - "127.0.0.1:8180:8080"
+    volumes:
+      - ./dev/bridge-realm.json:/opt/keycloak/data/import/bridge-realm.json:ro
+    environment:
+      PLATFORM_SECRET: ${PLATFORM_SECRET:?Define PLATFORM_SECRET}
+      ADMIN_SECRET: ${ADMIN_SECRET:?Define ADMIN_SECRET}
+      READER_SECRET: ${READER_SECRET:?Define READER_SECRET}
   api:
     build: .
     ports:
@@ -22,7 +33,7 @@ services:
     environment:
       DB_URL: jdbc:postgresql://db:5432/bridge
       DB_PASSWORD: ${DB_PASSWORD}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Define ADMIN_PASSWORD}
-      READER_PASSWORD: ${READER_PASSWORD:?Define READER_PASSWORD}
+      OIDC_ISSUER: http://127.0.0.1:8180/realms/bridge
+      OIDC_JWKS_URI: http://keycloak:8080/realms/bridge/protocol/openid-connect/certs
 volumes:
   data:

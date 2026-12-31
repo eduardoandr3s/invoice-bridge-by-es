@@ -2,7 +2,6 @@ package es.invoicebridge.customers.internal;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
-import java.security.Principal;
 import java.util.List;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -26,7 +25,7 @@ class CustomerController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    CustomerView create(@Valid @RequestBody Create input, Principal user) {
-        return service.create(input.companyId(), input.name(), input.email(), user.getName());
+    CustomerView create(@Valid @RequestBody Create input) {
+        return service.create(input.companyId(), input.name(), input.email());
     }
 }

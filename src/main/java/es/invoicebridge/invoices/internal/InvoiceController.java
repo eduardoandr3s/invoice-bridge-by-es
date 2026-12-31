@@ -4,7 +4,6 @@ import es.invoicebridge.integrations.api.Provider;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.math.BigDecimal;
-import java.security.Principal;
 import java.util.List;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
@@ -30,8 +29,8 @@ class InvoiceController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    InvoiceView create(@Valid @RequestBody Create input, Principal user) {
-        return service.create(input.customerId(), input.number(), input.amount(), user.getName());
+    InvoiceView create(@Valid @RequestBody Create input) {
+        return service.create(input.customerId(), input.number(), input.amount());
     }
 
     @GetMapping("/{id}")
@@ -42,7 +41,7 @@ class InvoiceController {
     record Send(@NotNull Provider provider) {}
 
     @PostMapping("/{id}/send")
-    InvoiceView send(@PathVariable long id, @Valid @RequestBody Send input, Principal user) {
-        return delivery.send(id, input.provider(), user.getName());
+    InvoiceView send(@PathVariable long id, @Valid @RequestBody Send input) {
+        return delivery.send(id, input.provider());
     }
 }

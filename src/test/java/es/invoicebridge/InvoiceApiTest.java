@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
@@ -21,16 +23,14 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(properties = {
-        "bridge.admin-password=test-admin-password",
-        "bridge.reader-password=test-reader-password",
         "spring.datasource.url=jdbc:h2:mem:bridge;MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
         "spring.datasource.username=sa",
         "spring.datasource.password="
 })
-@AutoConfigureMockMvc
+@AutoConfigureMockMvc(print = MockMvcPrint.NONE)
+@Import(JwtIssuer.class)
 class InvoiceApiTest {
-    private static final String ADMIN = basic("admin", "test-admin-password");
-    private static final String READER = basic("reader", "test-reader-password");
+    private final JwtIssuer.Accounts accounts = new JwtIssuer.Accounts();
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper mapper;
@@ -40,10 +40,10 @@ class InvoiceApiTest {
     void listsCreatedCompaniesAndCustomersWithTheirPublicFields() throws Exception {
         long company = company("  Bridge  ");
         long customer = customer(company, "client");
-        mvc.perform(get("/api/companies").header(AUTHORIZATION, READER))
+        mvc.perform(get("/api/companies").header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.id == " + company + ")].name", hasItem("Bridge")));
-        mvc.perform(get("/api/customers").header(AUTHORIZATION, READER))
+        mvc.perform(get("/api/customers").header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.id == " + customer + " && @.companyId == " + company
                         + " && @.name == 'client')].email", hasItem("client@example.org")));
@@ -60,7 +60,7 @@ class InvoiceApiTest {
         mvc.perform(write("/api/customers", """
                 {"companyId":9223372036854775807,"name":"Unknown","email":"unknown@example.org"}
                 """)).andExpect(status().isNotFound());
-        mvc.perform(get("/api/invoices/{id}", Long.MAX_VALUE).header(AUTHORIZATION, READER))
+        mvc.perform(get("/api/invoices/{id}", Long.MAX_VALUE).header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isNotFound());
         String send = "/api/invoices/" + Long.MAX_VALUE + "/send";
         mvc.perform(write(send, "{\"provider\":\"UNKNOWN\"}")).andExpect(status().isBadRequest());
@@ -92,7 +92,7 @@ class InvoiceApiTest {
         try {
             mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
                     .andExpect(status().isConflict());
-            mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, READER))
+            mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.reader()))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.attempts").value(0))
                     .andExpect(jsonPath("$.status").value("PENDING"));
@@ -106,7 +106,7 @@ class InvoiceApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.attempts").value(2))
                 .andExpect(jsonPath("$.status").value("SENT"));
-        mvc.perform(get("/api/operations").header(AUTHORIZATION, READER))
+        mvc.perform(get("/api/operations").header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.resourceId == " + id +
                         " && @.action == 'SEND_RECOVER_FAILED')].id", hasSize(1)))
@@ -119,19 +119,19 @@ class InvoiceApiTest {
         mvc.perform(get("/api/invoices")).andExpect(status().isUnauthorized());
         mvc.perform(get("/api/invoices").header(AUTHORIZATION, basic("admin", "incorrect")))
                 .andExpect(status().isUnauthorized());
-        mvc.perform(post("/api/companies").header(AUTHORIZATION, READER)
+        mvc.perform(post("/api/companies").header(AUTHORIZATION, accounts.reader())
                         .contentType(APPLICATION_JSON).content("{\"name\":\"Forbidden\"}"))
                 .andExpect(status().isForbidden());
-        mvc.perform(get("/api/invoices").header(AUTHORIZATION, READER))
+        mvc.perform(get("/api/invoices").header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isOk());
     }
 
     @Test
     void rejectsBrowserFormSubmissionsEvenForAdmin() throws Exception {
-        mvc.perform(post("/api/companies").header(AUTHORIZATION, ADMIN)
+        mvc.perform(post("/api/companies").header(AUTHORIZATION, accounts.admin())
                         .contentType("application/x-www-form-urlencoded").content("name=Blocked"))
                 .andExpect(status().isUnsupportedMediaType());
-        mvc.perform(post("/api/companies").header(AUTHORIZATION, ADMIN))
+        mvc.perform(post("/api/companies").header(AUTHORIZATION, accounts.admin()))
                 .andExpect(status().isUnsupportedMediaType());
     }
 
@@ -154,12 +154,12 @@ class InvoiceApiTest {
         mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"SUCCESS\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("SENT"));
-        mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, READER))
+        mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.number").value("N-001"))
                 .andExpect(jsonPath("$.amount").value(42.75))
                 .andExpect(jsonPath("$.status").value("SENT"));
-        mvc.perform(get("/api/invoices").header(AUTHORIZATION, READER))
+        mvc.perform(get("/api/invoices").header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[*].number", hasItem("N-001")));
     }
@@ -172,10 +172,10 @@ class InvoiceApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("FAILED"))
                 .andExpect(jsonPath("$.attempts").value(3));
-        mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, ADMIN))
+        mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.admin()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("FAILED"));
-        mvc.perform(get("/api/operations").header(AUTHORIZATION, ADMIN))
+        mvc.perform(get("/api/operations").header(AUTHORIZATION, accounts.admin()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.resourceId == " + id +
                         " && @.action == 'SEND_FAIL_FAILED' && @.actor == 'admin')]").value(hasSize(3)));
@@ -213,7 +213,9 @@ class InvoiceApiTest {
     }
 
     private long company(String name) throws Exception {
-        return create("/api/companies", "{\"name\":\"" + name + "\"}");
+        long id = create("/api/companies", "{\"name\":\"" + name + "\"}");
+        accounts.include(id);
+        return id;
     }
 
     private long customer(long companyId, String name) throws Exception {
@@ -236,8 +238,8 @@ class InvoiceApiTest {
         return mapper.readTree(response.getContentAsByteArray()).get("id").asLong();
     }
 
-    private static MockHttpServletRequestBuilder write(String url, String json) {
-        return post(url).header(AUTHORIZATION, ADMIN).contentType(APPLICATION_JSON).content(json);
+    private MockHttpServletRequestBuilder write(String url, String json) {
+        return post(url).header(AUTHORIZATION, accounts.admin()).contentType(APPLICATION_JSON).content(json);
     }
 
     private static String basic(String user, String password) {

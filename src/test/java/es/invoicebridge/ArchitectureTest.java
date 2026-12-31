@@ -21,11 +21,12 @@ import static com.tngtech.archunit.library.dependencies.SlicesRuleDefinition.sli
 class ArchitectureTest {
     private static final String ROOT = "es.invoicebridge.";
     private static final Map<String, List<String>> DEPENDENCIES = Map.of(
-            "companies", List.of("operations"),
-            "customers", List.of("companies", "operations"),
-            "invoices", List.of("customers", "integrations", "operations"),
+            "companies", List.of("operations", "security"),
+            "customers", List.of("companies", "operations", "security"),
+            "invoices", List.of("customers", "integrations", "operations", "security"),
             "integrations", List.of(),
-            "operations", List.of()
+            "operations", List.of("security"),
+            "security", List.of()
     );
     private static JavaClasses production;
 

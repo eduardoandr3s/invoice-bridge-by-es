@@ -4,38 +4,52 @@ Backend de portfolio para registrar empresas, clientes y facturas, simular la en
 
 ## Arranque local
 
-Desde la raíz del proyecto con Docker Compose, Bash y OpenSSL, genera las credenciales una vez. Conserva el archivo local para volver a usar el volumen de PostgreSQL.
+Usa Docker Compose, Bash, OpenSSL, curl y Python 3 con los puertos 8080 y 8180 libres. Reserva una base vacía para la demostración. Keycloak importa tres clientes sintéticos con permisos fijos sobre la empresa 1 para `admin` y `reader`. No conectes estos clientes a datos reales.
+
+Genera una vez los secretos que falten desde la raíz. Si vienes de Basic, conserva `DB_PASSWORD` para el volumen existente y retira las variables antiguas `ADMIN_PASSWORD` y `READER_PASSWORD`. Para probar en un proyecto separado usa `./scripts/smoke.sh`.
 
 ```bash
-if [ ! -e .env ]; then
-  (umask 077
-   for key in ADMIN_PASSWORD READER_PASSWORD DB_PASSWORD; do
-     echo "$key=$(openssl rand -hex 24)"
-   done > .env)
-fi
+(
+  umask 077
+  for key in DB_PASSWORD PLATFORM_SECRET ADMIN_SECRET READER_SECRET; do
+    if ! grep -qs "^${key}=" .env; then
+      echo "$key=$(openssl rand -hex 24)" >> .env
+    fi
+  done
+)
 docker compose up --build -d
-docker compose logs -f api
+docker compose logs -f api keycloak
 ```
 
-Cuando aparezca `Started InvoiceBridge`, pulsa Ctrl+C para salir de los logs. La API escucha en el puerto 8080 de localhost. Para detenerla conservando los datos usa `docker compose down`.
+Cuando hayan arrancado ambos servicios, sal de los registros con Ctrl+C. La API escucha en `127.0.0.1:8080` y el emisor en `127.0.0.1:8180/realms/bridge`. Usa `docker compose down` para detenerlos. Al recrear Keycloak se generan claves nuevas y hay que renovar los tokens.
 
 ## Demostración
 
-Ejemplo para una base vacía. Si ya hay datos, sustituye los identificadores por los devueltos en las altas y elige otro número de factura.
+La API acepta JWT Bearer. El script pide a Keycloak un token de cinco minutos por cliente. Ejecuta de nuevo las tres asignaciones de tokens cuando caduquen. Las llamadas siguientes suponen que la primera empresa, el primer cliente y la primera factura reciben el ID 1.
 
 ```bash
+set -a
 source .env
+set +a
+platform=$(scripts/token.sh platform)
+admin=$(scripts/token.sh admin)
+reader=$(scripts/token.sh reader)
 api=http://127.0.0.1:8080/api
-crear() {
-  curl -fsS -u "admin:$ADMIN_PASSWORD" -H 'Content-Type: application/json' -d "$2" "$api/$1"
+consulta() {
+  local token=$1
+  shift
+  curl -q --noproxy '*' -fsS -H @- "$@" <<<"Authorization: Bearer $token"
   echo
 }
-crear companies '{"name":"Taller Norte"}'
+crear() {
+  consulta "${3:-$admin}" -H 'Content-Type: application/json' -d "$2" "$api/$1"
+}
+crear companies '{"name":"Taller Norte"}' "$platform"
 crear customers '{"companyId":1,"name":"Librería Sur","email":"sur@example.org"}'
 crear invoices '{"customerId":1,"number":"F-001","amount":42.75}'
 crear invoices/1/send '{"provider":"RECOVER"}'
-curl -fsS -u "reader:$READER_PASSWORD" "$api/invoices/1"
-curl -fsS -u "reader:$READER_PASSWORD" "$api/operations"
+consulta "$reader" "$api/invoices/1"
+consulta "$reader" "$api/operations"
 ```
 
 La factura pasa de `PENDING` a `SENT` tras dos intentos. El historial incluye las tres altas, el intento fallido y la entrega.
@@ -53,11 +67,21 @@ Los importes son positivos en EUR con hasta dos decimales. El número es único 
 
 El simulador admite `SUCCESS` (éxito inmediato), `RECOVER` (éxito al segundo intento) y `FAIL` (tres fallos). El POST de envío devuelve 200 con el resultado del procesamiento. Comprueba el campo `status` para saber si hubo entrega. Tras `FAILED` se puede volver a solicitar el envío. El bloqueo de fila serializa peticiones simultáneas sobre la misma factura.
 
+## Identidad y permisos
+
+Fuera de Compose, configura `OIDC_ISSUER` con el emisor exacto y `OIDC_JWKS_URI` con la URL de sus claves públicas. Consulta la [guía del servidor de recursos de Spring Security](https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html) y la [importación de realms en Keycloak](https://www.keycloak.org/server/importExport). Ejemplo de permisos dentro de un token firmado con RS256, audiencia `invoicebridge`, emisor, sujeto y caducidad obligatorios.
+
+```json
+{"roles":["PLATFORM_ADMIN"],"memberships":{"1":"ADMIN","2":"READER"}}
+```
+
+El permiso de plataforma permite crear empresas. El emisor asigna después cada membresía. En el ejemplo, el sujeto puede escribir en la empresa 1 y consultar ambas. Un token inválido devuelve 401, una escritura sin permisos en una empresa visible devuelve 403 y un recurso ajeno devuelve 404. V2 conserva las operaciones históricas sin atribución comprobable fuera de los listados y registra su recuento al migrar.
+
 ## Verificación y desarrollo
 
 - Con JDK 21, ejecuta `./mvnw test` para las pruebas rápidas de Surefire con JUnit, Mockito, ArchUnit y MockMvc sobre H2. No requieren Docker.
 - Con JDK 21 y Docker en marcha, ejecuta `./mvnw verify`. Además de las pruebas rápidas, Failsafe ejecuta las clases `*IT` con Testcontainers y PostgreSQL 17. Usa puertos dinámicos y credenciales temporales, sin depender de Compose ni de un archivo `.env`.
-- Con Docker, Bash, OpenSSL, curl, Python 3 y el puerto 8080 libre, ejecuta `./scripts/smoke.sh`. Crea un proyecto Compose temporal y elimina sus contenedores y volumen al salir.
+- Con Docker, Bash, OpenSSL, curl, Python 3 y los puertos 8080 y 8180 libres, ejecuta `./scripts/smoke.sh`. Crea un proyecto Compose temporal y elimina sus contenedores y volumen al salir.
 - El cambio [invoice-mvp](openspec/changes/archive/2026-12-31-invoice-mvp/proposal.md) contiene la propuesta, el diseño, los requisitos y las tareas. Valida la [especificación vigente](openspec/specs/billing/spec.md) con `openspec validate billing --type spec --strict`. Para otra funcionalidad usa `openspec new change nombre-del-cambio`.
 
 ### Integración continua
@@ -70,7 +94,7 @@ Si falla la verificación, revisa `target/surefire-reports` y `target/failsafe-r
 
 ## Alcance
 
-Las cuentas son globales y los listados carecen de paginación. Consulta [Seguridad](SECURITY.md) antes de exponer la API. El MVP usa datos de demostración, un importe total por factura y proveedores locales simulados. Quedan fuera el desglose fiscal, los pagos y la emisión oficial.
+Los listados carecen de paginación. Consulta [Seguridad](SECURITY.md) antes de exponer la API. El MVP usa datos de demostración, un importe total por factura y proveedores locales simulados. Quedan fuera el desglose fiscal, los pagos y la emisión oficial.
 
 ## Arquitectura modular
 
@@ -78,12 +102,13 @@ InvoiceBridge se despliega como un único JAR y utiliza una base de datos. Cada 
 
 | Módulo | Contrato ofrecido a otros módulos | Dependencias permitidas |
 | --- | --- | --- |
-| `companies` | `CompanyDirectory` comprueba la existencia de una empresa | operations |
-| `customers` | `CustomerDirectory` resuelve el cliente y su empresa | companies, operations |
-| `invoices` | La creación y el envío se exponen por HTTP | customers, integrations, operations |
+| `companies` | `CompanyDirectory` comprueba la existencia de una empresa | operations, security |
+| `customers` | `CustomerDirectory` resuelve el cliente y su empresa | companies, operations, security |
+| `invoices` | La creación y el envío se exponen por HTTP | customers, integrations, operations, security |
 | `integrations` | `DeliveryGateway` ejecuta un intento del proveedor indicado | Ninguna |
-| `operations` | `OperationLog` registra una acción del usuario autenticado | Ninguna |
+| `operations` | `OperationLog` registra una acción del usuario autenticado | security |
+| `security` | `CompanyAccess` resuelve el sujeto y sus permisos | Ninguna |
 
-El paquete `security` configura los permisos globales y `web` traduce conflictos de integridad a HTTP 409. Los servicios abren la transacción de escritura. El registro de operaciones requiere esa misma transacción, de modo que un error al guardar el historial revierte el cambio. Un fallo simulado del proveedor sí se guarda, junto con cada intento realizado.
+El paquete `security` valida JWT y resuelve las membresías y `web` traduce conflictos de integridad a HTTP 409. Los servicios abren la transacción de escritura. El registro de operaciones requiere esa misma transacción, de modo que un error al guardar el historial revierte el cambio. Un fallo simulado del proveedor sí se guarda, junto con cada intento realizado.
 
 [ArchitectureTest](src/test/java/es/invoicebridge/ArchitectureTest.java) verifica los límites de los módulos y la ausencia de ciclos con ArchUnit. La prueba de Docker también lanza dos envíos simultáneos de una misma factura en PostgreSQL y comprueba que solo uno se registra como entregado.

@@ -3,10 +3,12 @@ package es.invoicebridge;
 import java.math.BigDecimal;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class MigrationIT extends PostgresTestSupport {
     @Test
@@ -26,8 +28,10 @@ class MigrationIT extends PostgresTestSupport {
         assertThat(invoice).isEqualTo(first);
         jdbc.update("""
                 insert into operation(created_at, actor, action, resource_id)
-                values (now(), 'legacy', 'CREATE_CUSTOMER', ?), (now(), 'legacy', 'SEND_SUCCESS_SENT', ?)
-                """, first, invoice);
+                values (now(), 'legacy', 'CREATE_CUSTOMER', ?), (now(), 'legacy', 'SEND_SUCCESS_SENT', ?),
+                       (now(), 'legacy', 'CREATE_INVOICE', ?), (now(), 'legacy', 'CREATE_COMPANY', ?),
+                       (now(), 'legacy', 'UNKNOWN', ?), (now(), 'legacy', 'CREATE_CUSTOMER', 9999)
+                """, first, invoice, invoice, north, invoice);
 
         var latest = Flyway.configure().dataSource(source).load();
         latest.migrate();
@@ -43,8 +47,15 @@ class MigrationIT extends PostgresTestSupport {
                 .containsEntry("amount", new BigDecimal("42.75")).containsEntry("customer_id", second)
                 .containsEntry("company_id", south).containsEntry("attempts", 1).containsEntry("status", "SENT");
         assertThat(jdbc.queryForList("""
-                select action from operation where resource_id=? and actor='legacy' order by id
-                """, String.class, invoice)).containsExactly("CREATE_CUSTOMER", "SEND_SUCCESS_SENT");
+                select company_id from operation where actor='legacy' order by id
+                """, Long.class)).containsExactly(north, south, south, north, null, null);
+        assertThat(jdbc.queryForList("""
+                select action from operation where company_id is null order by id
+                """, String.class)).containsExactly("UNKNOWN", "CREATE_CUSTOMER");
+        assertThatThrownBy(() -> jdbc.update("""
+                insert into operation(created_at, actor, action, resource_id)
+                values (now(), 'new', 'CREATE_COMPANY', ?)
+                """, north)).isInstanceOf(DataIntegrityViolationException.class);
     }
 
     private long customer(JdbcTemplate jdbc, long company) {

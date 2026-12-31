@@ -9,6 +9,7 @@ class Operation {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     Long id;
     Instant createdAt = Instant.now();
+    Long companyId;
     String actor;
     String action;
     Long resourceId;
