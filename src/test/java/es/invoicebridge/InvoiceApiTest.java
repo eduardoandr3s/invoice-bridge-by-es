@@ -1,5 +1,7 @@
 package es.invoicebridge;
 
+import java.util.Collections;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -210,6 +212,151 @@ class InvoiceApiTest {
                 .andExpect(status().isBadRequest());
         mvc.perform(write("/api/invoices", invoice(Long.MAX_VALUE, "C-002", "50")))
                 .andExpect(status().isNotFound());
+    }
+
+    private static final String LINE = """
+            {"description":"  Servicio  ","quantity":2,"unitPrice":10,"taxPercent":21,"discountPercent":10}
+            """;
+    private static final String FRACTION = """
+            {"description":"Unidad","quantity":0.125,"unitPrice":0.40,"taxPercent":10}
+            """;
+
+    @Test
+    void exposesOrderedLinesOnlyOnAuthorizedDetailAndKeepsSummaryContract() throws Exception {
+        long customer = customer(company("Detalle"), "detalle");
+        String body = withLines(customer, LINE + "," + FRACTION);
+        var summary = mvc.perform(write("/api/invoices", body))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.amount").value(21.84))
+                .andExpect(jsonPath("$.lines").doesNotHaveJsonPath())
+                .andExpect(jsonPath("$.totals").doesNotHaveJsonPath())
+                .andReturn().getResponse();
+        long id = mapper.readTree(summary.getContentAsByteArray()).get("id").asLong();
+        String path = "/api/invoices/" + id;
+        mvc.perform(get("/api/invoices").header(AUTHORIZATION, accounts.reader()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].id").value(id))
+                .andExpect(jsonPath("$[0].lines").doesNotHaveJsonPath())
+                .andExpect(jsonPath("$[0].totals").doesNotHaveJsonPath());
+        mvc.perform(get(path).header(AUTHORIZATION, accounts.reader()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.lines.length()").value(2))
+                .andExpect(jsonPath("$.lines[0].description").value("Servicio"))
+                .andExpect(jsonPath("$.lines[0].discountPercent").value(10.0))
+                .andExpect(jsonPath("$.lines[0].taxPercent").value(21.0))
+                .andExpect(jsonPath("$.lines[0].gross").value(20.0))
+                .andExpect(jsonPath("$.lines[0].discount").value(2.0))
+                .andExpect(jsonPath("$.lines[0].net").value(18.0))
+                .andExpect(jsonPath("$.lines[0].tax").value(3.78))
+                .andExpect(jsonPath("$.lines[0].amount").value(21.78))
+                .andExpect(jsonPath("$.lines[1].description").value("Unidad"))
+                .andExpect(jsonPath("$.lines[1].quantity").value(0.125))
+                .andExpect(jsonPath("$.lines[1].unitPrice").value(0.4))
+                .andExpect(jsonPath("$.lines[1].discountPercent").value(0.0))
+                .andExpect(jsonPath("$.totals.gross").value(20.05))
+                .andExpect(jsonPath("$.totals.discount").value(2.0))
+                .andExpect(jsonPath("$.totals.net").value(18.05))
+                .andExpect(jsonPath("$.totals.tax").value(3.79))
+                .andExpect(jsonPath("$.totals.amount").value(21.84))
+                .andExpect(jsonPath("$.amount").value(21.84));
+        mvc.perform(post("/api/invoices").header(AUTHORIZATION, accounts.reader())
+                        .contentType(APPLICATION_JSON).content(body))
+                .andExpect(status().isForbidden());
+
+        var outsider = new JwtIssuer.Accounts();
+        outsider.include(company("Ajena"));
+        mvc.perform(get(path).header(AUTHORIZATION, outsider.admin()))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.lines").doesNotHaveJsonPath());
+        mvc.perform(post("/api/invoices").header(AUTHORIZATION, outsider.admin())
+                        .contentType(APPLICATION_JSON).content(body))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void acceptsOneHundredLinesWithZeroValueItemsAndMaximumPrice() throws Exception {
+        long customer = customer(company("Máximo"), "maximo");
+        String zero = """
+                {"description":" %s ","quantity":999999.999,"unitPrice":0,"taxPercent":100}
+                """.formatted("x".repeat(200));
+        String items = String.join(",", Collections.nCopies(99, zero)) + """
+                ,{"description":"Máximo","quantity":1,"unitPrice":999999999999.99,"taxPercent":0}
+                """;
+        long id = create("/api/invoices", withLines(customer, items));
+        mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.reader()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.amount").value(999999999999.99))
+                .andExpect(jsonPath("$.lines.length()").value(100))
+                .andExpect(jsonPath("$.lines[0].description").value("x".repeat(200)))
+                .andExpect(jsonPath("$.lines[99].description").value("Máximo"));
+    }
+
+    @Test
+    void refusesOversizedJsonBeforeWritingAnOtherwiseValidInvoice() throws Exception {
+        long customer = customer(company("Carga"), "carga");
+        mvc.perform(write("/api/invoices", withLines(customer, FRACTION) + " ".repeat(256 * 1024)))
+                .andExpect(status().is(413));
+        assertNoInvoicesOrAudit();
+    }
+
+    @Test
+    void rejectsInvalidModesAndClientSuppliedAmountsWithoutWrites() throws Exception {
+        long customer = customer(company("Modos"), "modos");
+        String prefix = "{\"customerId\":" + customer + ",\"number\":\"L\"";
+        for (String invalid : List.of("", ",\"amount\":1,\"lines\":null", ",\"amount\":null,\"lines\":[" + LINE + "]",
+                ",\"amount\":1,\"totals\":null", ",\"lines\":[]", ",\"lines\":[null]",
+                ",\"amount\":1,\"lines\":[" + LINE + "]", ",\"amount\":1,\"totals\":{}",
+                ",\"lines\":[" + LINE + "],\"gross\":1")) {
+            mvc.perform(write("/api/invoices", prefix + invalid + "}"))
+                    .andExpect(status().isBadRequest());
+        }
+        for (String field : List.of("gross", "discount", "net", "tax", "amount")) {
+            mvc.perform(write("/api/invoices", withLines(customer, LINE.replace("}", ",\"" + field + "\":1}"))))
+                    .andExpect(status().isBadRequest());
+        }
+        assertNoInvoicesOrAudit();
+    }
+
+    @Test
+    void rejectsInvalidLineDataExcessPrecisionZeroAndOverflowWithoutWrites() throws Exception {
+        long customer = customer(company("Límites"), "limites");
+        String high = line("2", "300000000000", "21", "10");
+        for (String invalid : List.of(
+                String.join(",", Collections.nCopies(101, LINE)),
+                LINE.replace("Servicio", ""), LINE.replace("Servicio", "x".repeat(201)),
+                LINE.replace("Servicio", "\\u0000"), LINE.replace("\"taxPercent\":21,", ""),
+                line("1e2147483647", "1", "0", "0"), line("0", "1", "0", "0"), line("0.0001", "1", "0", "0"),
+                line("1000000", "1", "0", "0"), line("1", "-1", "0", "0"),
+                line("1", "0.001", "0", "0"), line("1", "1000000000000", "0", "0"),
+                line("1", "1", "100.01", "0"), line("1", "1", "-1", "0"),
+                line("1", "1", "1.001", "0"), line("1", "1", "0", "100.01"),
+                line("1", "1", "0", "-1"), line("1", "1", "0", "0.001"),
+                line("1", "1", "0", "100"), line("1", "0", "0", "0"),
+                line("4", "300000000000", "0", "90"), high + "," + high,
+                line("2", "300000000000", "100", "10"))) {
+            mvc.perform(write("/api/invoices", withLines(customer, invalid)))
+                    .andExpect(status().isBadRequest());
+        }
+        assertNoInvoicesOrAudit();
+    }
+
+    private void assertNoInvoicesOrAudit() throws Exception {
+        mvc.perform(get("/api/invoices").header(AUTHORIZATION, accounts.reader()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$").isEmpty());
+        mvc.perform(get("/api/operations").header(AUTHORIZATION, accounts.reader()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(2));
+    }
+
+    private static String line(String quantity, String price, String tax, String discount) {
+        return """
+                {"description":"Test","quantity":%s,"unitPrice":%s,"taxPercent":%s,"discountPercent":%s}
+                """.formatted(quantity, price, tax, discount);
+    }
+
+    private String withLines(long customer, String lines) {
+        return """
+                {"customerId":%d,"number":"L","lines":[%s]}
+                """.formatted(customer, lines);
     }
 
     private long company(String name) throws Exception {

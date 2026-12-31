@@ -13,12 +13,15 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 class InvoiceService {
     private final InvoiceRepository repository;
+    private final InvoiceLineRepository lineRepository;
     private final CompanyAccess access;
     private final OperationLog operations;
     private final CustomerDirectory directory;
 
-    InvoiceService(CompanyAccess access, InvoiceRepository repository, OperationLog operations, CustomerDirectory directory) {
+    InvoiceService(CompanyAccess access, InvoiceRepository repository,
+                   InvoiceLineRepository lineRepository, OperationLog operations, CustomerDirectory directory) {
         this.access = access;
+        this.lineRepository = lineRepository;
         this.repository = repository;
         this.operations = operations;
         this.directory = directory;
@@ -28,13 +31,16 @@ class InvoiceService {
         return repository.findByCompanyIdIn(access.companies()).stream().map(InvoiceView::from).toList();
     }
 
-    InvoiceView find(long id) {
-        return repository.findByIdAndCompanyIdIn(id, access.companies()).map(InvoiceView::from)
+    @Transactional(readOnly = true)
+    public InvoiceDetail find(long id) {
+        var invoice = repository.findByIdAndCompanyIdIn(id, access.companies())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        var lines = lineRepository.findOrdered(invoice.id);
+        return new InvoiceDetail(InvoiceView.from(invoice), lines.isEmpty() ? null : InvoiceCalculator.summarize(lines));
     }
 
     @Transactional
-    public InvoiceView create(long customerId, String number, BigDecimal amount) {
+    public InvoiceView create(long customerId, String number, BigDecimal amount, List<InvoiceLineInput> lines) {
         var customer = directory.findReference(customerId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
         access.requireAdmin(customer.companyId());
@@ -42,8 +48,12 @@ class InvoiceService {
         invoice.companyId = customer.companyId();
         invoice.customerId = customer.id();
         invoice.number = number.strip();
-        invoice.amount = amount;
+        var breakdown = lines == null ? null : InvoiceCalculator.calculate(lines);
+        invoice.amount = breakdown == null ? amount : breakdown.totals().amount();
         var saved = repository.save(invoice);
+        if (breakdown != null) {
+            lineRepository.save(saved.id, breakdown.lines());
+        }
         operations.record(invoice.companyId, "CREATE_INVOICE", saved.id);
         return InvoiceView.from(saved);
     }

@@ -80,3 +80,15 @@ attempts = [op for op in get("/operations") if op["resourceId"] == 2 and op["act
 assert len(attempts) == 1 and attempts[0]["action"] == "SEND_SUCCESS_SENT", attempts
 print("Concurrent requests:", statuses, "persisted attempts:", len(attempts))
 PY
+
+# Comprobar el cálculo por línea y su lectura tras la persistencia.
+post_json invoices '{"customerId":1,"number":"F-003","lines":[
+  {"description":"Servicio","quantity":2,"unitPrice":10,"discountPercent":10,"taxPercent":21},
+  {"description":"Fracción","quantity":0.125,"unitPrice":0.40,"taxPercent":10}
+]}' | python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["amount"]==21.84 and "lines" not in data'
+authorized "$reader" "$base/invoices/3" | python3 -c '
+import json,sys
+data=json.load(sys.stdin)
+assert [line["amount"] for line in data["lines"]] == [21.78, 0.06]
+assert data["totals"] == {"gross":20.05,"discount":2,"net":18.05,"tax":3.79,"amount":21.84}
+print("Desglose verificado, total EUR", data["amount"])'

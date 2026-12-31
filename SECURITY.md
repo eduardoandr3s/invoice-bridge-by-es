@@ -25,6 +25,16 @@ La empresa de una factura se obtiene del cliente autorizado. La auditoría toma 
 SELECT count(*) FROM operation WHERE company_id IS NULL;
 ```
 
+## Desglose de facturas
+
+El alta con líneas exige permiso `ADMIN` sobre la empresa del cliente. El detalle comprueba primero que la factura sea visible para el sujeto. Solo entonces consulta las líneas de esa factura. Quien tenga permiso de lectura verá también las descripciones, precios y descuentos. Mantén esos datos fuera de los listados, la auditoría y los registros de diagnóstico.
+
+El servidor acepta de 1 a 100 líneas y rechaza los importes calculados que envíe el cliente. Calcula y suma los importes por línea antes de guardar la factura. Los precios y porcentajes proceden del administrador de la empresa. La validación aritmética no certifica que correspondan a una tarifa acordada o a una norma fiscal. La modalidad histórica de alta por importe sigue confiando en el total indicado por ese administrador.
+
+El alta de facturas limita el cuerpo a 256 KiB antes de deserializar el JSON, incluso si se omite `Content-Length`. Este límite es independiente del máximo de 100 líneas. Configura también límites de concurrencia y tiempos de lectura en la entrada HTTP para acotar el coste de las peticiones simultáneas o lentas.
+
+Trata las descripciones como texto libre. Evita incluir secretos o datos personales innecesarios y aplica la codificación adecuada al mostrarlas en HTML o exportarlas a hojas de cálculo.
+
 ## Límites de la demostración
 
 En Compose, el emisor es `http://127.0.0.1:8180/realms/bridge` y la API obtiene las claves por la red interna. El tráfico HTTP sin cifrar exige confiar en el host y los contenedores de esa red. Los clientes `platform`, `admin` y `reader` usan `client_credentials`. El sujeto identifica la cuenta de servicio. Quienes compartan su secreto tendrán el mismo actor en la auditoría. Keycloak no tiene volumen persistente en esta configuración. Al recrearlo, las claves y los sujetos pueden cambiar. Para usuarios reales usa identidades individuales y un emisor persistente.

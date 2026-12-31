@@ -59,13 +59,47 @@ La factura pasa de `PENDING` a `SENT` tras dos intentos. El historial incluye la
 | /companies | GET, POST | Listar y crear empresas |
 | /customers | GET, POST | Listar y crear clientes de una empresa |
 | /invoices | GET, POST | Listar y crear facturas por cliente |
-| /invoices/{id} | GET | Consultar estado, importe e intentos acumulados |
+| /invoices/{id} | GET | Consultar estado, importe, intentos y desglose disponible |
 | /invoices/{id}/send | POST | Ejecutar hasta tres intentos inmediatos |
 | /operations | GET | Consultar acciones, actor, recurso y fecha |
 
 Los importes son positivos en EUR con hasta dos decimales. El número es único por empresa. Las altas devuelven 201. Un dato inválido devuelve 400, una referencia inexistente 404 y un número duplicado o reenvío de una factura enviada 409.
 
 El simulador admite `SUCCESS` (éxito inmediato), `RECOVER` (éxito al segundo intento) y `FAIL` (tres fallos). El POST de envío devuelve 200 con el resultado del procesamiento. Comprueba el campo `status` para saber si hubo entrega. Tras `FAILED` se puede volver a solicitar el envío. El bloqueo de fila serializa peticiones simultáneas sobre la misma factura.
+
+## Facturas con líneas
+
+En `POST /api/invoices` envía solo una de las dos formas de importe, `amount` o `lines`. El siguiente ejemplo continúa la demostración anterior con una segunda factura.
+
+```bash
+crear invoices '{
+  "customerId":1,
+  "number":"F-002",
+  "lines":[
+    {"description":"Servicio","quantity":2,"unitPrice":10,"discountPercent":10,"taxPercent":21},
+    {"description":"Fracción","quantity":0.125,"unitPrice":0.40,"taxPercent":10}
+  ]
+}'
+consulta "$reader" "$api/invoices/2"
+```
+
+El alta y el listado conservan el resumen con `amount` de 21,84 EUR. El detalle de esta factura añade `lines` en orden, cada una con sus datos de entrada y sus cinco importes, y el siguiente objeto `totals`.
+
+```json
+{"gross":20.05,"discount":2.00,"net":18.05,"tax":3.79,"amount":21.84}
+```
+
+El servidor redondea a céntimos con `HALF_UP` en cada paso por línea. Multiplica cantidad por precio, descuenta el porcentaje del bruto y aplica el impuesto a la base resultante. En la segunda línea, el impuesto de 0,005 EUR se redondea a 0,01 EUR. Los totales suman los importes ya redondeados. Las facturas por importe directo y las históricas conservan su detalle original.
+
+| Campo por línea | Valores admitidos |
+| --- | --- |
+| `description` | De 1 a 200 caracteres tras recortar los extremos |
+| `quantity` | Positiva, hasta 6 cifras enteras y 3 decimales |
+| `unitPrice` | Desde cero, hasta 12 cifras enteras y 2 decimales |
+| `taxPercent` | Obligatorio, de 0 a 100 con hasta 2 decimales |
+| `discountPercent` | Opcional, mismo rango que el impuesto, por defecto cero |
+
+Se admiten de 1 a 100 líneas. Enviar importes calculados, exceder 999.999.999.999,99 EUR en cualquier importe o generar un total de cero devuelve 400. El alta rechaza cuerpos mayores de 256 KiB con 413. La migración V3 añade `invoice_line`. La cabecera, las líneas y el registro de auditoría se guardan en la misma transacción.
 
 ## Identidad y permisos
 
@@ -94,7 +128,7 @@ Si falla la verificación, revisa `target/surefire-reports` y `target/failsafe-r
 
 ## Alcance
 
-Los listados carecen de paginación. Consulta [Seguridad](SECURITY.md) antes de exponer la API. El MVP usa datos de demostración, un importe total por factura y proveedores locales simulados. Quedan fuera el desglose fiscal, los pagos y la emisión oficial.
+Los listados carecen de paginación. Consulta [Seguridad](SECURITY.md) antes de exponer la API. El proyecto usa datos de demostración y proveedores locales simulados. Quedan fuera las reglas fiscales específicas de cada país, los pagos y la emisión oficial.
 
 ## Arquitectura modular
 

@@ -37,6 +37,7 @@ class MigrationIT extends PostgresTestSupport {
         latest.migrate();
         latest.validate();
         assertThat(latest.info().pending()).isEmpty();
+        assertThat(jdbc.queryForObject("select count(*) from invoice_line", Long.class)).isZero();
         assertThat(jdbc.queryForObject("select company_id from customer where id = ?", Long.class, first))
                 .isEqualTo(north);
         assertThat(jdbc.queryForMap("""

@@ -1,5 +1,9 @@
 package es.invoicebridge.invoices.internal;
 
+import com.fasterxml.jackson.annotation.JsonAnySetter;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import es.invoicebridge.integrations.api.Provider;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
@@ -24,17 +28,34 @@ class InvoiceController {
         return service.list();
     }
 
-    record Create(@NotNull @Positive Long customerId, @NotBlank @Size(max = 50) String number,
-                 @NotNull @Positive @Digits(integer = 12, fraction = 2) BigDecimal amount) {}
+    static class Create {
+        @JsonProperty @NotNull @Positive Long customerId;
+        @JsonProperty @NotBlank @Size(max = 50) String number;
+        @JsonSetter(nulls = Nulls.FAIL) @Positive @Digits(integer = 12, fraction = 2) BigDecimal amount;
+        @JsonSetter(nulls = Nulls.FAIL) @Size(min = 1, max = 100) List<@NotNull @Valid InvoiceLineInput> lines;
+
+        @AssertTrue
+        public boolean isValidAmountOrLines() {
+            return amount == null ? lines != null : lines == null && amount.scale() >= -11;
+        }
+
+        @JsonAnySetter
+        void checkExtra(String name, Object value) {
+            switch (name) {
+                case "gross", "discount", "net", "tax", "total", "totals", "subtotal" ->
+                        throw new IllegalArgumentException("Importe calculado por el servidor");
+            }
+        }
+    }
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     InvoiceView create(@Valid @RequestBody Create input) {
-        return service.create(input.customerId(), input.number(), input.amount());
+        return service.create(input.customerId, input.number, input.amount, input.lines);
     }
 
     @GetMapping("/{id}")
-    InvoiceView find(@PathVariable long id) {
+    InvoiceDetail find(@PathVariable long id) {
         return service.find(id);
     }
 

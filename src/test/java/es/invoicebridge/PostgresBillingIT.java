@@ -60,6 +60,53 @@ class PostgresBillingIT extends PostgresTestSupport {
     }
 
     @Test
+    void rollsBackHeaderLinesAndAuditAndPreservesCompanyNumbering() throws Exception {
+        long company = company("Detalle");
+        long buyer = customer(company, "detalle");
+        long before = jdbc.queryForObject("select count(*) from invoice_line", Long.class);
+        jdbc.execute("alter table invoice_line add constraint reject_second check (description <> 'Segunda')");
+        try {
+            mvc.perform(withLines(buyer)).andExpect(status().isConflict());
+            assertNoPartialInvoice(company, before);
+        } finally {
+            jdbc.execute("alter table invoice_line drop constraint reject_second");
+        }
+
+        jdbc.execute("alter table operation add constraint reject_creation check "
+                + "(company_id <> " + company + " or action <> 'CREATE_INVOICE')");
+        try {
+            mvc.perform(withLines(buyer)).andExpect(status().isConflict());
+            assertNoPartialInvoice(company, before);
+        } finally {
+            jdbc.execute("alter table operation drop constraint reject_creation");
+        }
+
+        long id = create(withLines(buyer));
+        assertThat(jdbc.queryForList("select description from invoice_line where invoice_id=? order by position",
+                String.class, id)).containsExactly("Primera", "Segunda");
+        assertThat(jdbc.queryForObject("select amount from invoice where id=?", java.math.BigDecimal.class, id))
+                .isEqualByComparingTo("0.12");
+        mvc.perform(invoice(buyer)).andExpect(status().isConflict());
+        create(withLines(customer(company("Otra"), "otra")));
+    }
+
+    private void assertNoPartialInvoice(long company, long previousLines) {
+        assertThat(jdbc.queryForObject("select count(*) from invoice where company_id=?", Long.class, company))
+                .isZero();
+        assertThat(jdbc.queryForObject("select count(*) from invoice_line", Long.class)).isEqualTo(previousLines);
+        assertThat(jdbc.queryForObject("select count(*) from operation where company_id=? and action='CREATE_INVOICE'",
+                Long.class, company)).isZero();
+    }
+
+    private MockHttpServletRequestBuilder withLines(long buyer) {
+        return write("/api/invoices", """
+                {"customerId":%d,"number":"F-001","lines":[
+                  {"description":"Primera","quantity":1,"unitPrice":0.05,"taxPercent":10},
+                  {"description":"Segunda","quantity":1,"unitPrice":0.05,"taxPercent":10}]}
+                """.formatted(buyer));
+    }
+
+    @Test
     void rollsBackBothAttemptsWhenRecordingRecoveryFails() throws Exception {
         long id = create(invoice(customer(company("Rollback"), "rollback")));
         jdbc.execute("alter table operation add constraint reject_recovery check "
