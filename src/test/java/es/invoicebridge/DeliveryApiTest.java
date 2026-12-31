@@ -77,6 +77,7 @@ class DeliveryApiTest {
     @BeforeEach
     void createInvoice() throws Exception {
         jdbc.update("delete from delivery");
+        jdbc.update("delete from delivery_turn");
         company = create("/api/companies", "{\"name\":\"Entrega\"}");
         accounts.include(company);
         long customer = create("/api/customers",
@@ -418,6 +419,7 @@ class DeliveryApiTest {
         answer(rejected());
         assertRequestIsRolledBack();
         assertThat(deliveries()).isEmpty();
+        assertThat(turns()).isEmpty();
         expect(Provider.SUCCESS, "FAILED", 1);
         // Tampoco debe alterar una entrega anterior.
         assertRequestIsRolledBack();
@@ -598,7 +600,11 @@ class DeliveryApiTest {
     }
 
     private List<Object> state() {
-        return List.of(invoice(), deliveries(), actions());
+        return List.of(invoice(), deliveries(), actions(), turns());
+    }
+
+    private List<Map<String, Object>> turns() {
+        return jdbc.queryForList("select provider, last_turn from delivery_turn where company_id = ? order by provider", company);
     }
 
     private OffsetDateTime now() {

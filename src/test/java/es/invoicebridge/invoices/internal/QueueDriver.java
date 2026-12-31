@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.jdbc.core.JdbcTemplate;
 
 /** Maneja la cola desde las pruebas. El reloj está parado y solo avanza cuando la prueba lo indica. */
 @TestConfiguration(proxyBeanMethods = false)
@@ -67,6 +68,16 @@ public class QueueDriver {
                 }
             }
         } while (executed);
+    }
+
+    /** Hace la revisión periódica que da turno a los trabajos aceptados por una versión sin reparto. */
+    public void createMissingTurns() {
+        queue.createMissingTurns();
+    }
+
+    /** La misma revisión sobre otra base, sin arrancar la aplicación. */
+    public static void createMissingTurns(JdbcTemplate jdbc) {
+        new DeliveryTurnRepository(jdbc).createMissing();
     }
 
     public void advance(Duration duration) {

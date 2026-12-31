@@ -5,6 +5,8 @@ import com.tngtech.archunit.core.importer.ImportOption;
 import es.invoicebridge.integrations.api.DeliveryGateway;
 import es.invoicebridge.integrations.api.DeliveryRequest;
 import es.invoicebridge.integrations.api.DeliveryResult;
+import es.invoicebridge.integrations.api.Provider;
+import es.invoicebridge.invoices.internal.QueueDriver;
 import es.invoicebridge.operations.api.OperationLog;
 import java.net.URI;
 import java.time.Duration;
@@ -67,7 +69,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "logging.level.es.invoicebridge=TRACE"
 })
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
-@Import({JwtIssuer.class, DeliveryQueueSecurityTest.Gateway.class})
+@Import({JwtIssuer.class, QueueDriver.class, DeliveryQueueSecurityTest.Gateway.class})
 @ExtendWith(OutputCaptureExtension.class)
 class DeliveryQueueSecurityTest {
     private final JwtIssuer.Accounts accounts = new JwtIssuer.Accounts();
@@ -77,6 +79,7 @@ class DeliveryQueueSecurityTest {
     @Autowired JdbcTemplate jdbc;
     @Autowired Gateway gateway;
     @Autowired @Qualifier("deliveryWorker") SmartLifecycle worker;
+    @Autowired QueueDriver queue;
     private long company;
     private long id;
 
@@ -139,6 +142,32 @@ class DeliveryQueueSecurityTest {
         send(accounts.admin(), "SUCCESS").andExpect(status().isAccepted());
         process("SENT");
         assertRefusedWithoutSideEffects();
+    }
+
+    /** La misma identidad administra las dos empresas. Ninguna solicitud de la primera la adelanta a la segunda. */
+    @Test
+    void requestsNeitherMoveNorMultiplyTheTurnOfTheirCompany() throws Exception {
+        long other = create("/api/companies", Map.of("name", "Otra"));
+        accounts.include(other);
+        send(accounts.admin(), "SUCCESS").andExpect(status().isAccepted());
+        assertThat(attended(1)).containsExactly(company);
+
+        var turns = turns();
+        for (int i = 0; i < 5; i++) {
+            id = invoice(company);
+            send(accounts.admin(), "SUCCESS").andExpect(status().isAccepted());
+            send(accounts.admin(), "SUCCESS").andExpect(status().isConflict());
+            send(accounts.admin(), "RECOVER").andExpect(status().isConflict());
+            send(accounts.admin(), "ajeno").andExpect(status().isBadRequest());
+            assertRefusedWithoutSideEffects();
+        }
+        assertThat(turns()).isEqualTo(turns);
+
+        for (int i = 0; i < 2; i++) {
+            id = invoice(other);
+            send(accounts.admin(), "SUCCESS").andExpect(status().isAccepted());
+        }
+        assertThat(attended(5)).containsExactly(other, company, other, company, company);
     }
 
     @Test
@@ -256,7 +285,21 @@ class DeliveryQueueSecurityTest {
         for (String table : List.of("invoice", "delivery", "operation")) {
             rows.addAll(jdbc.queryForList("select * from " + table + " order by id"));
         }
+        rows.addAll(turns());
         return rows;
+    }
+
+    private List<Map<String, Object>> turns() {
+        return jdbc.queryForList("select * from delivery_turn order by provider, company_id");
+    }
+
+    /** Ejecuta con un solo hilo los intentos indicados y devuelve la empresa de cada uno. */
+    private List<Long> attended(int attempts) {
+        long last = jdbc.queryForObject("select max(id) from operation", Long.class);
+        for (int i = 0; i < attempts; i++) {
+            assertThat(queue.run(Provider.SUCCESS)).isTrue();
+        }
+        return jdbc.queryForList("select company_id from operation where id > ? order by id", Long.class, last);
     }
 
     private List<String> history() {
@@ -288,7 +331,7 @@ class DeliveryQueueSecurityTest {
     private long invoice(long companyId) throws Exception {
         long customer = create("/api/customers",
                 Map.of("companyId", companyId, "name", "Cliente", "email", "cliente@example.org"));
-        return create("/api/invoices", Map.of("customerId", customer, "number", "F-1", "amount", 42.75));
+        return create("/api/invoices", Map.of("customerId", customer, "number", "F-" + customer, "amount", 42.75));
     }
 
     private long create(String path, Map<String, Object> body) throws Exception {

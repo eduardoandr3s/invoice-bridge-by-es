@@ -49,6 +49,11 @@ class DeliverySettingsTest {
         }
 
         @Bean
+        DeliveryTurnRepository turns() {
+            return mock(DeliveryTurnRepository.class);
+        }
+
+        @Bean
         OperationLog operations() {
             return mock(OperationLog.class);
         }

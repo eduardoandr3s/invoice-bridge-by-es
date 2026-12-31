@@ -21,14 +21,14 @@ interface DeliveryRepository extends JpaRepository<Delivery, Long> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     Optional<Delivery> findForRecordingById(long id);
 
-    /** Bloquea las entregas vencidas y omite las que otro trabajador tiene bloqueadas. */
+    /** Bloquea las entregas vencidas de una empresa y omite las que otro trabajador tiene bloqueadas. */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @QueryHints(@QueryHint(name = "jakarta.persistence.lock.timeout", value = SKIP_LOCKED))
     @Query("""
             select d from Delivery d
-            where d.provider = :provider and d.gateway = :gateway and d.nextRunAt <= :now
-              and (d.leaseUntil is null or d.leaseUntil <= :now)
+            where d.provider = :provider and d.gateway = :gateway and d.companyId = :companyId
+              and d.nextRunAt <= :now and (d.leaseUntil is null or d.leaseUntil <= :now)
             order by d.nextRunAt, d.id
             """)
-    List<Delivery> findDue(Provider provider, String gateway, Instant now, Limit limit);
+    List<Delivery> findDue(Provider provider, String gateway, long companyId, Instant now, Limit limit);
 }

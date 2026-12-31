@@ -8,9 +8,11 @@ import es.invoicebridge.invoices.internal.QueueDriver;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -18,10 +20,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -72,12 +77,10 @@ class DeliveryQueueIT extends PostgresTestSupport {
     void stopWorkersAndEmptyTheQueue() throws Exception {
         queue.stop();
         jdbc.update("delete from delivery");
+        jdbc.update("delete from delivery_turn");
         when(gateway.mode()).thenReturn("HTTP");
         deliver(request -> accepted("r-" + request.key()));
-        long company = create("/api/companies", "{\"name\":\"Cola\"}");
-        accounts.include(company);
-        customer = create("/api/customers",
-                "{\"companyId\":" + company + ",\"name\":\"Cliente\",\"email\":\"cliente@example.org\"}");
+        customer = customer("Cola");
     }
 
     @AfterEach
@@ -165,7 +168,10 @@ class DeliveryQueueIT extends PostgresTestSupport {
         }
     }
 
-    /** La reclamación y el registro bloquean la entrega y después la factura, que es lo único que bloquea la solicitud. */
+    /**
+     * La reclamación bloquea el turno, la entrega y la factura. El registro, la entrega y la factura. La solicitud, en
+     * cambio, bloquea primero la factura.
+     */
     @Test
     void aRequestDuringAClaimOrARecordDoesNotDeadlock() throws Exception {
         long id = queued(SUCCESS);
@@ -208,7 +214,7 @@ class DeliveryQueueIT extends PostgresTestSupport {
     private void awaitBlocked(long connections) {
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(jdbc.queryForObject("""
                 select count(*) from pg_stat_activity
-                where datname = current_database() and wait_event_type = 'Lock' and query ilike '%invoice%'
+                where datname = current_database() and wait_event_type = 'Lock'
                 """, Long.class)).isEqualTo(connections));
     }
 
@@ -265,6 +271,306 @@ class DeliveryQueueIT extends PostgresTestSupport {
         assertThat(calls).hasSizeGreaterThan(accepted.get());
         assertThat(calls).extracting(DeliveryRequest::key).containsOnly(key(id));
         assertThat(calls).extracting(DeliveryRequest::attempt).containsOnly(1);
+    }
+
+    /** Una transacción abierta hace de hilo que ya reclamó un trabajo y avanzó el turno, pero aún no lo ha confirmado. */
+    @Test
+    void workersMeetInACompanyOnlyWhenNoOtherHasFreeJobs() throws Exception {
+        long large = customer;
+        long small = customer("Otra");
+        for (int i = 1; i <= 4; i++) {
+            queued(large, "A-" + i);
+        }
+        queued(small, "B-1");
+        queued(small, "B-2");
+        transactions.executeWithoutResult(tx -> {
+            assertThat(queue.abandon(SUCCESS)).isTrue();
+            for (int i = 0; i < 5; i++) {
+                assertThat(completed(work(SUCCESS))).isTrue();
+            }
+            assertThat(calls).extracting(DeliveryRequest::number).containsExactly("B-1", "B-2", "A-2", "A-3", "A-4");
+            assertThat(completed(work(SUCCESS))).isFalse();
+        });
+    }
+
+    /** Entre la lista de empresas y el bloqueo del turno, otro trabajador puede atender a una de ellas y confirmarlo. */
+    @Test
+    void aWorkerSkipsACompanyThatReceivedATurnAfterListingIt() throws Exception {
+        long first = queued(customer, "A-1");
+        long second = customer("Segunda");
+        queued(second, "B-1");
+        queued(second, "B-2");
+        queued(customer("Tercera"), "C-1");
+        transactions.executeWithoutResult(tx -> {
+            // El trabajador interrumpido no puede llevarse el único trabajo de la primera empresa y sigue con la lista.
+            jdbc.queryForObject("select id from delivery where invoice_id = ? for update", Long.class, first);
+            assertThat(runInterruptedBy(() -> assertThat(completed(work(SUCCESS))).isTrue())).isTrue();
+        });
+        assertThat(calls).extracting(DeliveryRequest::number).containsExactly("B-1", "C-1");
+    }
+
+    /** Un trabajador bloquea el turno y otro se lleva el trabajo sin poder moverlo. El intento debe consumirlo igual. */
+    @Test
+    void anAttemptConsumesTheTurnThatAnotherWorkerHolds() throws Exception {
+        long other = customer("Otra");
+        queued(customer, "A-1");
+        assertThat(queue.run(SUCCESS)).isTrue();
+        queued(other, "B-1");
+        assertThat(queue.run(SUCCESS)).isTrue();
+        queued(customer, "A-2");
+        assertThat(runInterruptedBy(() -> assertThat(completed(work(SUCCESS))).isTrue())).isFalse();
+        queued(customer, "A-3");
+        queued(other, "B-2");
+        assertThat(queue.run(SUCCESS)).isTrue();
+        assertThat(queue.run(SUCCESS)).isTrue();
+        assertThat(calls).extracting(DeliveryRequest::number).containsExactly("A-1", "B-1", "A-2", "B-2", "A-3");
+    }
+
+    /** Ejecuta un intento en otro hilo y lo interrumpe cuando ya tiene un turno y aún no ha buscado su trabajo. */
+    private boolean runInterruptedBy(Runnable action) {
+        var interrupted = new AtomicReference<Thread>();
+        var queries = new AtomicInteger();
+        when(gateway.mode()).thenAnswer(call -> {
+            // La primera consulta es para la lista de empresas y la segunda, para buscar el trabajo.
+            if (Thread.currentThread() == interrupted.get() && queries.incrementAndGet() == 2) {
+                action.run();
+            }
+            return "HTTP";
+        });
+        return completed(threads.submit(() -> {
+            interrupted.set(Thread.currentThread());
+            return queue.run(SUCCESS);
+        }));
+    }
+
+    /** El turno queda modificado y sin confirmar, como lo dejaría una instancia detenida a mitad de una reclamación. */
+    @Test
+    void aRetainedTurnDelaysNeitherWorkersNorRequests() throws Exception {
+        queued(customer, "A-1");
+        queued(customer, "A-2");
+        long same = invoice(customer, "A-3");
+        long other = invoice(customer("Otra"), "B-1");
+        transactions.executeWithoutResult(tx -> {
+            assertThat(queue.abandon(SUCCESS)).isTrue();
+            // La única empresa con trabajos puede ocupar también este hilo.
+            assertThat(completed(work(SUCCESS))).isTrue();
+            assertThat(completed(work(SUCCESS))).isFalse();
+            assertThat(completed(threads.submit(() -> send(same, SUCCESS)))).isEqualTo(202);
+            assertThat(completed(threads.submit(() -> send(other, SUCCESS)))).isEqualTo(202);
+            completed(CompletableFuture.runAsync(queue::createMissingTurns, threads));
+            assertThat(completed(work(SUCCESS))).isTrue();
+            assertThat(completed(work(SUCCESS))).isTrue();
+        });
+        assertThat(calls).extracting(DeliveryRequest::number).containsExactly("A-2", "B-1", "A-3");
+        assertThat(turns()).hasSize(2);
+    }
+
+    @Test
+    void companiesServedAtTheSameTimeShareATurnAndKeepAlternating() throws Exception {
+        long other = customer("Otra");
+        for (int i = 1; i <= 3; i++) {
+            queued(customer, "A-" + i);
+            queued(other, "B-" + i);
+        }
+        transactions.executeWithoutResult(tx -> {
+            assertThat(queue.abandon(SUCCESS)).isTrue();
+            assertThat(completed(work(SUCCESS))).isTrue();
+        });
+        assertThat(turns()).hasSize(2).containsOnly(1L);
+        for (int i = 0; i < 4; i++) {
+            assertThat(queue.run(SUCCESS)).isTrue();
+        }
+        var companies = calls.stream().map(request -> request.number().substring(0, 1)).toList();
+        assertThat(companies.subList(1, 3)).containsExactlyInAnyOrder("A", "B");
+        assertThat(companies.subList(3, 5)).containsExactlyInAnyOrder("A", "B");
+    }
+
+    /** El trabajador espera por la factura con el turno y la entrega bloqueados. Nadie más necesita esperarle. */
+    @Test
+    void aWorkerWaitingForAnInvoiceHoldsNobodyElse() throws Exception {
+        long first = queued(customer, "A-1");
+        long second = invoice(customer, "A-2");
+        long other = queued(customer("Otra"), "B-1");
+        var waiting = transactions.execute(tx -> {
+            jdbc.queryForObject("select id from invoice where id = ? for update", Long.class, first);
+            var worker = work(SUCCESS);
+            awaitBlocked(1);
+            assertThat(completed(threads.submit(() -> send(second, SUCCESS)))).isEqualTo(202);
+            queue.createMissingTurns();
+            assertThat(completed(work(SUCCESS))).isTrue();
+            assertThat(completed(work(SUCCESS))).isTrue();
+            assertThat(completed(work(SUCCESS))).isFalse();
+            assertThat(calls).extracting(DeliveryRequest::number).containsExactly("B-1", "A-2");
+            assertThat(worker).isNotDone();
+            return worker;
+        });
+        assertThat(completed(waiting)).isTrue();
+        for (long id : List.of(first, second, other)) {
+            assertInvoice(id, "SENT", 1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void simultaneousFirstRequestsOfACompanyLeaveASingleTurn(boolean reverted) throws Exception {
+        long first = invoice();
+        long second = invoice();
+        var request = transactions.execute(tx -> {
+            assertThat(sendWithinTransaction(first)).isEqualTo(202);
+            var other = threads.submit(() -> send(second, SUCCESS));
+            awaitBlocked(1);
+            if (reverted) {
+                tx.setRollbackOnly();
+            }
+            return other;
+        });
+        assertThat(completed(request)).isEqualTo(202);
+        assertThat(turns()).hasSize(1);
+        assertInvoice(first, reverted ? "PENDING" : "QUEUED", 0);
+        assertThat(queue.run(SUCCESS)).isTrue();
+        assertThat(queue.run(SUCCESS)).isEqualTo(!reverted);
+        assertInvoice(second, "SENT", 1);
+    }
+
+    /**
+     * Altas de empresas nuevas, envíos repetidos, reclamaciones, recuperaciones, registros y arranques a la vez.
+     * PostgreSQL resuelve un interbloqueo cancelando una transacción, lo que haría fallar a alguno de los hilos.
+     */
+    @RepeatedTest(3)
+    void everythingAtOnceNeitherDeadlocksNorLosesCount() throws Exception {
+        var invoices = new ArrayList<Long>();
+        for (int i = 0; i < 4; i++) {
+            long buyer = customer("Empresa " + i);
+            for (int number = 1; number <= 3; number++) {
+                invoices.add(invoice(buyer, "E-" + number));
+            }
+        }
+        int target = 150;
+        var accepted = new ConcurrentLinkedQueue<Long>();
+        var turn = new AtomicInteger();
+        deliver(request -> {
+            if (turn.incrementAndGet() % 7 == 0) {
+                queue.advance(LEASE);
+                queue.run(SUCCESS);
+            }
+            return rejected();
+        });
+        var competitors = new ArrayList<Future<?>>();
+        for (int i = 0; i < 4; i++) {
+            int start = i;
+            competitors.add(threads.submit(() -> {
+                for (int next = start; accepted.size() < target; next++) {
+                    long id = invoices.get(next % invoices.size());
+                    int status = send(id, SUCCESS);
+                    assertThat(status).isIn(202, 409);
+                    if (status == 202) {
+                        accepted.add(id);
+                    }
+                }
+                return null;
+            }));
+        }
+        for (int i = 0; i < 3; i++) {
+            competitors.add(threads.submit(() -> {
+                while (accepted.size() < target) {
+                    queue.run(SUCCESS);
+                }
+            }));
+        }
+        competitors.add(threads.submit(() -> {
+            while (accepted.size() < target) {
+                queue.createMissingTurns();
+            }
+        }));
+        for (var competitor : competitors) {
+            competitor.get(60, SECONDS);
+        }
+        queue.finish();
+
+        for (long id : invoices) {
+            // Cada solicitud aceptada termina con un rechazo definitivo y deja un único intento registrado.
+            int requests = Collections.frequency(accepted, id);
+            assertThat(requests).isPositive();
+            assertInvoice(id, "FAILED", requests);
+            assertThat(actions(id)).hasSize(2 * requests);
+        }
+        assertThat(turns()).hasSize(4).doesNotContain(0L);
+    }
+
+    @Test
+    void aWorkerReachesACompanyBehindManyBlockedOnes() {
+        var companies = queueOneJobInEachOf(50);
+        transactions.executeWithoutResult(tx -> {
+            jdbc.queryForList("select id from delivery where company_id < ? for update", companies.getLast());
+            assertThat(completed(work(SUCCESS))).isTrue();
+            assertThat(jdbc.queryForObject("select status from delivery where company_id = ?", String.class,
+                    companies.getLast())).isEqualTo("SENT");
+        });
+    }
+
+    /** Las empresas que van delante sin nada que atender ahora no deben ocupar el cupo de candidatas de una reclamación. */
+    @Test
+    void companiesWithoutDueJobsDoNotHideTheRest() {
+        var companies = queueOneJobInEachOf(181);
+        String change = "update delivery set %s where company_id >= ? and company_id < ?";
+        jdbc.update(change.formatted("gateway = 'LOCAL'"), companies.getFirst(), companies.get(60));
+        jdbc.update(change.formatted("next_run_at = next_run_at + interval '1 second'"), companies.get(60), companies.get(120));
+        jdbc.update(change.formatted("lease_until = next_run_at + interval '1 second'"), companies.get(120), companies.getLast());
+        assertThat(queue.run(SUCCESS)).isTrue();
+        assertThat(jdbc.queryForList("select company_id from delivery where status = 'SENT'", Long.class))
+                .containsExactly(companies.getLast());
+        assertThat(queue.run(SUCCESS)).isFalse();
+    }
+
+    @Test
+    void startingGivesATurnToJobsQueuedByAVersionWithoutThem() {
+        var companies = queueOneJobInEachOf(3);
+        jdbc.update("delete from delivery_turn");
+        queue.start();
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(jdbc.queryForList(
+                "select distinct status from delivery", String.class)).containsExactly("SENT"));
+        assertThat(jdbc.queryForList("select company_id from delivery_turn where last_turn > 0", Long.class))
+                .containsExactlyInAnyOrderElementsOf(companies);
+    }
+
+    /** Dos instancias que arrancan a la vez crean los mismos turnos. La segunda espera a la primera y no falla. */
+    @Test
+    void simultaneousReviewsLeaveOneTurnPerCompany() {
+        queueOneJobInEachOf(3);
+        jdbc.update("delete from delivery_turn");
+        var second = transactions.execute(tx -> {
+            queue.createMissingTurns();
+            var review = CompletableFuture.runAsync(queue::createMissingTurns, threads);
+            awaitBlocked(1);
+            return review;
+        });
+        completed(second);
+        assertThat(turns()).containsExactly(0L, 0L, 0L);
+    }
+
+    /** Empresas con un trabajo vencido y sin turnos anteriores, por orden de identificador. */
+    private List<Long> queueOneJobInEachOf(int count) {
+        var companies = jdbc.queryForList(
+                "insert into company(name) select 'Masa' from generate_series(1, ?) returning id", Long.class, count);
+        long first = companies.getFirst();
+        jdbc.update("insert into customer(company_id, name, email) select id, 'Masa', 'masa@example.org' from company "
+                + "where id >= ?", first);
+        jdbc.update("""
+                insert into invoice(company_id, customer_id, number, amount, status, attempts, created_at)
+                select company_id, id, 'M-1', 1, 'QUEUED', 0, now() from customer where company_id >= ?
+                """, first);
+        jdbc.update("""
+                insert into delivery(invoice_id, active_invoice_id, provider, gateway, idempotency_key, invoice_reference,
+                                     status, uncertain, reservation, created_at, company_id, actor, attempt, next_run_at)
+                select id, id, 'SUCCESS', 'HTTP', gen_random_uuid(), gen_random_uuid(), 'ACTIVE', false, 1, now(),
+                       company_id, 'admin', 1, ? from invoice where company_id >= ?
+                """, Timestamp.from(queue.now()), first);
+        queue.createMissingTurns();
+        return companies;
+    }
+
+    private List<Long> turns() {
+        return jdbc.queryForList("select last_turn from delivery_turn", Long.class);
     }
 
     @Test
@@ -385,8 +691,26 @@ class DeliveryQueueIT extends PostgresTestSupport {
         }
     }
 
+    /** Crea una empresa y devuelve su cliente. */
+    private long customer(String name) throws Exception {
+        long company = create("/api/companies", "{\"name\":\"" + name + "\"}");
+        accounts.include(company);
+        return create("/api/customers",
+                "{\"companyId\":" + company + ",\"name\":\"" + name + "\",\"email\":\"cliente@example.org\"}");
+    }
+
     private long invoice() throws Exception {
-        return create("/api/invoices", "{\"customerId\":" + customer + ",\"number\":\"" + UUID.randomUUID() + "\",\"amount\":42.75}");
+        return invoice(customer, UUID.randomUUID().toString());
+    }
+
+    private long invoice(long customer, String number) throws Exception {
+        return create("/api/invoices", "{\"customerId\":" + customer + ",\"number\":\"" + number + "\",\"amount\":42.75}");
+    }
+
+    private long queued(long customer, String number) throws Exception {
+        long id = invoice(customer, number);
+        assertThat(send(id, SUCCESS)).isEqualTo(202);
+        return id;
     }
 
     private long queued(Provider provider) throws Exception {
@@ -398,6 +722,15 @@ class DeliveryQueueIT extends PostgresTestSupport {
     private int send(long id, Provider provider) throws Exception {
         return mvc.perform(post("/api/invoices/{id}/send", id).header(AUTHORIZATION, accounts.admin())
                 .contentType(APPLICATION_JSON).content("{\"provider\":\"" + provider + "\"}")).andReturn().getResponse().getStatus();
+    }
+
+    /** MockMvc atiende la solicitud en este hilo, por lo que se suma a la transacción abierta. */
+    private int sendWithinTransaction(long id) {
+        try {
+            return send(id, SUCCESS);
+        } catch (Exception ex) {
+            throw new AssertionError(ex);
+        }
     }
 
     private void awaitInvoice(long id, String status, int attempts) {

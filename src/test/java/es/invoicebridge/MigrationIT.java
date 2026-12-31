@@ -1,5 +1,6 @@
 package es.invoicebridge;
 
+import es.invoicebridge.invoices.internal.QueueDriver;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.stream.Stream;
@@ -182,6 +183,70 @@ class MigrationIT extends PostgresTestSupport {
         insert(jdbc, failed, failed, "SUCCESS", "ACTIVE", null);
         assertThat(jdbc.queryForList("select status from delivery order by id", String.class))
                 .containsExactly("SENT", "FAILED", "SENT", "ACTIVE");
+    }
+
+    @Test
+    void givesATurnToTheJobsQueuedInV5WithoutChangingThem() {
+        var source = new DriverManagerDataSource(database.getJdbcUrl() + "&currentSchema=v5",
+                database.getUsername(), database.getPassword());
+        var flyway = Flyway.configure().dataSource(source).schemas("v5");
+        flyway.target("5").load().migrate();
+        var jdbc = new JdbcTemplate(source);
+        long north = jdbc.queryForObject("insert into company(name) values ('Norte') returning id", Long.class);
+        long south = jdbc.queryForObject("insert into company(name) values ('Sur') returning id", Long.class);
+        long idle = jdbc.queryForObject("insert into company(name) values ('Sin cola') returning id", Long.class);
+        long queued = job(jdbc, north, "QUEUED", "SUCCESS", 1);
+        long processing = job(jdbc, north, "PROCESSING", "RECOVER", 2);
+        jdbc.update("update delivery set lease_until = now() + interval '30 seconds' where invoice_id = ?", processing);
+        job(jdbc, south, "RETRY_WAIT", "FAIL", 3);
+        long uncertain = job(jdbc, idle, "FAILED", "SUCCESS", 3);
+        jdbc.update("update delivery set next_run_at = null, uncertain = true where invoice_id = ?", uncertain);
+        var tables = List.of("company", "customer", "invoice", "delivery");
+        var before = tables.stream().map(table -> jdbc.queryForList("select * from " + table + " order by id")).toList();
+
+        var latest = flyway.target("latest").load();
+        latest.migrate();
+        latest.validate();
+        assertThat(latest.info().pending()).isEmpty();
+        assertThat(turns(jdbc)).isEmpty();
+        QueueDriver.createMissingTurns(jdbc);
+        assertThat(turns(jdbc)).containsExactly("FAIL " + south + " 0", "RECOVER " + north + " 0", "SUCCESS " + north + " 0");
+
+        assertThat(tables.stream().map(table -> jdbc.queryForList("select * from " + table + " order by id")).toList())
+                .isEqualTo(before);
+
+        jdbc.update("update delivery_turn set last_turn = 7 where provider = 'SUCCESS'");
+        // La versión anterior sigue pudiendo cerrar y aceptar trabajos sin conocer los turnos.
+        jdbc.update("update delivery set status = 'SENT', receipt_id = 'r-1', active_invoice_id = null, next_run_at = null "
+                + "where invoice_id = ?", queued);
+        job(jdbc, north, "QUEUED", "SUCCESS", 1);
+        job(jdbc, south, "QUEUED", "SUCCESS", 1);
+        // Al actualizar otra vez solo se crea el turno que falta y se conservan los demás.
+        for (int start = 0; start < 2; start++) {
+            QueueDriver.createMissingTurns(jdbc);
+            assertThat(turns(jdbc)).containsExactly("FAIL " + south + " 0", "RECOVER " + north + " 0",
+                    "SUCCESS " + north + " 7", "SUCCESS " + south + " 0");
+        }
+        for (String invalid : List.of("('SUCCESS', " + north + ")", "('SUCCESS', 9999)", "(null, " + idle + ")", "('FAIL', null)")) {
+            assertThatThrownBy(() -> jdbc.update("insert into delivery_turn(provider, company_id) values " + invalid))
+                    .as(invalid).isInstanceOf(DataIntegrityViolationException.class);
+        }
+    }
+
+    private static List<String> turns(JdbcTemplate jdbc) {
+        return jdbc.queryForList("select provider || ' ' || company_id || ' ' || last_turn from delivery_turn "
+                + "order by provider, company_id", String.class);
+    }
+
+    /** Trabajo programado como lo escribe V5, con su factura. */
+    private long job(JdbcTemplate jdbc, long company, String status, String provider, int attempt) {
+        long invoice = jdbc.queryForObject("""
+                insert into invoice(company_id, customer_id, number, amount, status, attempts, created_at)
+                values (?, ?, gen_random_uuid()::text, 12.10, ?, ?, now()) returning id
+                """, Long.class, company, customer(jdbc, company), status, attempt - 1);
+        insert(jdbc, invoice, invoice, provider, "ACTIVE", null);
+        assertThat(schedule(jdbc, invoice, company, "admin", attempt)).isEqualTo(1);
+        return invoice;
     }
 
     private static void rejectsJob(JdbcTemplate jdbc, long invoice, Long company, String actor, int attempt, String constraint) {

@@ -18,7 +18,9 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -30,6 +32,8 @@ class DeliveryWorkerTest {
         var gateway = mock(DeliveryGateway.class);
         var reservation = new DeliveryQueue.Reservation(1, 2, new DeliveryRequest(SUCCESS, 1, UUID.randomUUID(),
                 UUID.randomUUID(), "F-1", BigDecimal.TEN));
+        // No poder revisar los turnos tampoco impide atender la cola.
+        doThrow(new IllegalStateException()).when(queue).createMissingTurns();
         when(queue.claim(any())).thenReturn(Optional.empty());
         when(queue.claim(SUCCESS)).thenReturn(Optional.of(reservation));
         var called = new CountDownLatch(1);
@@ -46,6 +50,7 @@ class DeliveryWorkerTest {
         application.refresh();
         var worker = application.getBean(DeliveryWorker.class);
         assertThat(called.await(10, SECONDS)).isTrue();
+        verify(queue, timeout(10_000)).createMissingTurns();
 
         var closing = CompletableFuture.runAsync(application::close);
         await().atMost(Duration.ofSeconds(10)).until(() -> !worker.isRunning());

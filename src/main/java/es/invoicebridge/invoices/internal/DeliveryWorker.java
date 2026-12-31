@@ -4,6 +4,7 @@ import es.invoicebridge.integrations.api.DeliveryGateway;
 import es.invoicebridge.integrations.api.DeliveryRequest;
 import es.invoicebridge.integrations.api.DeliveryResult;
 import es.invoicebridge.integrations.api.Provider;
+import java.time.Duration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
@@ -39,13 +40,15 @@ class DeliveryWorker implements SmartLifecycle {
     @Override
     public void start() {
         var scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(settings.workers() * Provider.values().length);
+        scheduler.setPoolSize(settings.workers() * Provider.values().length + 1);
         scheduler.setThreadNamePrefix("delivery-");
         // Al parar, termina el intento en curso y deja el resto en la cola.
         scheduler.setWaitForTasksToCompleteOnShutdown(true);
         scheduler.setAwaitTerminationMillis(settings.lease().toMillis());
         scheduler.initialize();
         threads = scheduler;
+        // Sin turno, un trabajo no se atiende. También al arrancar, por si la versión anterior no los guardaba.
+        scheduler.scheduleWithFixedDelay(this::createMissingTurns, Duration.ofMinutes(1));
         for (var provider : Provider.values()) {
             for (int i = 0; i < settings.workers(); i++) {
                 scheduler.scheduleWithFixedDelay(() -> drain(provider), settings.pollInterval());
@@ -59,6 +62,14 @@ class DeliveryWorker implements SmartLifecycle {
         threads = null;
         if (scheduler != null) {
             scheduler.shutdown();
+        }
+    }
+
+    private void createMissingTurns() {
+        try {
+            queue.createMissingTurns();
+        } catch (RuntimeException ex) {
+            log.error("No se pudieron revisar los turnos de la cola: {}", ex.getClass().getName());
         }
     }
 

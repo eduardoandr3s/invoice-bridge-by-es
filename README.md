@@ -84,7 +84,7 @@ Los proveedores simulados son `SUCCESS` (éxito inmediato), `RECOVER` (éxito al
 
 Cada solicitud hace hasta tres intentos. El segundo espera cinco segundos y el tercero treinta. `attempts` acumula los intentos de todas las solicitudes. El historial guarda la solicitud como `QUEUE_<alias>` y cada intento como `SEND_<alias>_<resultado>`, a nombre de quien pidió el envío aunque su token ya haya caducado.
 
-La cola está en PostgreSQL y varias instancias pueden compartirla. Cada proveedor tiene sus propios hilos, de modo que la lentitud de uno no retrasa a los demás. Si la API se detiene durante un intento, este se repite con la misma clave cuando vence su reserva. Mantén sincronizados los relojes de las instancias.
+La cola está en PostgreSQL y varias instancias pueden compartirla. Cada proveedor tiene sus propios hilos, de modo que la lentitud de uno no retrasa a los demás. Dentro de un proveedor, los intentos se alternan entre las empresas con envíos pendientes y todas pesan lo mismo. Una empresa con muchos envíos no hace esperar a las demás hasta terminarlos. Cada empresa conserva su orden de llegada. Si la API se detiene durante un intento, este se repite con la misma clave cuando vence su reserva. Mantén sincronizados los relojes de las instancias.
 
 | Propiedad | Valor predeterminado | Uso |
 | --- | --- | --- |
@@ -93,11 +93,15 @@ La cola está en PostgreSQL y varias instancias pueden compartirla. Cada proveed
 | `bridge.delivery.workers` | `2` | Hilos por proveedor en cada instancia. Con `0` acepta solicitudes sin procesarlas. Con más de tres, amplía también las conexiones a la base |
 | `bridge.delivery.poll-interval` | `1s` | Frecuencia de consulta de la cola |
 
+### Actualizar la cola
+
+Detén la versión anterior antes de arrancar la que reparte los turnos, que aplica la migración V6. No hace falta vaciar la cola. Al arrancar, los trabajos pendientes entran en el reparto. Para volver atrás, detenla y arranca la versión anterior, que atiende por orden de llegada.
+
 ### Actualizar desde el envío síncrono
 
-Detén la versión anterior antes de arrancar esta, que aplica la migración V5. Un envío que quedó a medias no se reanuda solo. Repítelo al mismo proveedor cuando venza su reserva para recuperarlo con su clave original.
+Detén la versión anterior antes de arrancar esta, que aplica las migraciones desde V5. Un envío que quedó a medias no se reanuda solo. Repítelo al mismo proveedor cuando venza su reserva para recuperarlo con su clave original.
 
-Para volver a la versión anterior, bloquea la entrada de envíos, espera a que esta consulta devuelva cero y cambia de versión. No llegará a cero con `bridge.delivery.workers=0` ni si quedan trabajos de otro modo de entrega.
+Para volver a la versión síncrona, bloquea la entrada de envíos, espera a que esta consulta devuelva cero y cambia de versión. No llegará a cero con `bridge.delivery.workers=0` ni si quedan trabajos de otro modo de entrega.
 
 ```bash
 docker compose exec db psql -U bridge -d bridge -Atc \

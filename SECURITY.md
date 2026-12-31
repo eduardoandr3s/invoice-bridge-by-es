@@ -51,6 +51,8 @@ Los trabajadores actúan sin usuario autenticado. Cada intento usa la empresa y 
 
 Una reserva vencida repite la llamada con la misma clave sin intervención. La ausencia de duplicados depende de que el proveedor respete esa clave.
 
+Los intentos de cada proveedor se alternan entre las empresas con envíos pendientes. La primera solicitud de una empresa a un proveedor la sitúa delante. Ninguna otra, aceptada o rechazada, cambia su posición, que solo se mueve al reservar un intento. La API no muestra los turnos.
+
 ## Entrega por HTTP
 
 Con `bridge.delivery.mode=http` el cliente solo elige un alias. El destino y la credencial de cada alias se fijan en la configuración del servidor.
@@ -80,7 +82,10 @@ Los proveedores simulados reciben HTTP sin cifrar. Cada uno comparte con la API 
 - Los filtros de empresa se aplican en la aplicación. El acceso directo a la base, las copias de seguridad y las consultas nuevas requieren controles propios. Restringe las cuentas de base de datos y comprueba el aislamiento de cada nueva ruta con dos empresas.
 - Antes de usar datos reales, aplica límites de peticiones y tamaño de cabeceras, restringe los intentos de autenticación en el proveedor y define la retención del historial.
 - El modo de entrega predeterminado es `local`. Marca facturas como enviadas sin contactar con ningún proveedor. Comprueba `DELIVERY_MODE` antes de desplegar.
-- La cola no limita los trabajos por empresa ni reparte los turnos. Con los valores predeterminados, un proveedor que agota los plazos admite unos 30 intentos por minuto en cada instancia y los envíos de una empresa retrasan los posteriores de las demás a ese proveedor. Limita las solicitudes por empresa en la entrada HTTP y supervisa los trabajos pendientes.
+- La cola no limita los trabajos por empresa. El exceso retrasa sobre todo a quien lo genera, aunque ocupa espacio en la base. Todas las empresas pesan lo mismo y quien administre varias obtiene un turno por cada una. Con los valores predeterminados, un proveedor que agota los plazos admite unos 30 intentos por minuto en cada instancia, a repartir entre las empresas activas. Limita las solicitudes en la entrada HTTP y supervisa los trabajos pendientes.
+- La espera de un envío permite estimar cuántas empresas usan a la vez ese proveedor, no cuáles ni cuántos envíos tienen.
+- Un trabajo sin fila en `delivery_turn` no se atiende ni deja errores en los registros. Ocurre si la versión sin reparto acepta envíos con la nueva ya en marcha. Cada instancia con hilos de cola crea las que falten al arrancar y cada minuto.
+- Una transacción detenida después de avanzar un turno lo retiene hasta que se cierra su conexión. Mientras tanto, los envíos de esa empresa a ese proveedor ceden ante los de las demás, aunque se siguen aceptando. Configura `idle_in_transaction_session_timeout` en PostgreSQL para cerrarla.
 - Recuperar una reserva no cuenta como intento. Si el resultado nunca se puede guardar o el proceso cae en cada llamada, esta se repite al vencer cada reserva, sin límite. Vigila las facturas que permanezcan en `PROCESSING`.
 - Un trabajo cuya factura no se encuentre en su empresa detendría la cola de su proveedor. Las restricciones de V5 lo impiden. Mantenlas activas al restaurar copias o corregir datos.
 - Cada hilo de la cola ocupa una conexión a la base al reservar y al registrar. Con más de tres hilos por proveedor pueden agotar las diez conexiones predeterminadas y retrasar las peticiones. Ajusta ambos valores a la vez.
