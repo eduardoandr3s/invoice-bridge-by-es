@@ -20,20 +20,20 @@ El administrador SHALL poder registrar empresas, clientes asociados y facturas d
 - **THEN** se devuelve 409
 
 ### Requirement: Envío
-El sistema SHALL registrar cada intento y realizar hasta tres intentos por solicitud.
+El sistema SHALL aceptar el envío de forma asíncrona, registrar cada intento lógico y ejecutar hasta tres intentos por solicitud.
 
 #### Scenario: Proveedor no disponible
-- **WHEN** se solicita FAIL
-- **THEN** la consulta devuelve FAILED y tres intentos tras el primer envío
+- **WHEN** se acepta FAIL sobre una factura pendiente
+- **THEN** tras agotar el trabajo la consulta devuelve FAILED y tres intentos
 
 #### Scenario: Entrega completada
-- **WHEN** se solicita SUCCESS para una factura pendiente
-- **THEN** pasa a SENT y futuros envíos devuelven 409
+- **WHEN** se acepta SUCCESS para una factura pendiente
+- **THEN** al completar el trabajo pasa a SENT y futuros envíos devuelven 409
 
 #### Scenario: Recuperación de un fallo transitorio
-- **WHEN** se solicita RECOVER en una factura pendiente
-- **THEN** el primer intento falla, el segundo tiene éxito y no se ejecuta el tercero
+- **WHEN** se acepta RECOVER en una factura pendiente
+- **THEN** el primer intento falla, el segundo tiene éxito tras la espera y no se ejecuta el tercero
 
 #### Scenario: Nuevo envío tras agotar los intentos
-- **WHEN** se solicita SUCCESS después de un envío FAIL
-- **THEN** se devuelve SENT con cuatro intentos acumulados y se mantienen las operaciones anteriores
+- **WHEN** se acepta SUCCESS después de completar un envío FAIL simulado sin aceptación remota
+- **THEN** al terminar se consulta SENT con cuatro intentos acumulados y se mantienen las operaciones anteriores

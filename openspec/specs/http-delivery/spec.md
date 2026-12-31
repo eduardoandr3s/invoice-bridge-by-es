@@ -58,20 +58,24 @@ Cada entrega lógica SHALL conservar su clave y una sola aceptación remota.
 El sistema SHALL reservar cada entrega antes de la llamada y conservar los resultados inciertos hasta obtener un recibo.
 
 #### Scenario: Envío en curso
-- **WHEN** llega otra solicitud mientras la reserva de la factura sigue vigente
+- **WHEN** llega otra solicitud mientras la factura tiene un envío sin terminar
 - **THEN** recibe 409 sin llamar al proveedor ni registrar intentos
 
 #### Scenario: Reserva caducada
 - **WHEN** el proceso cae tras la aceptación remota y la reserva vence
-- **THEN** un nuevo envío al mismo proveedor recupera el recibo original con la misma clave y la factura pasa a SENT
+- **THEN** un trabajador recupera sin intervención el recibo original con la misma clave y la factura pasa a SENT
 
 #### Scenario: Cambio de proveedor
 - **WHEN** se agotan los intentos con algún timeout y se solicita otro proveedor
 - **THEN** recibe 409 y la entrega conserva su clave hasta conciliar con el proveedor original
 
+#### Scenario: Conciliación
+- **WHEN** se repite el envío de una entrega incierta al mismo proveedor
+- **THEN** se acepta con 202 y recupera el recibo original con la misma clave
+
 #### Scenario: Confirmación tardía
-- **WHEN** una solicitud intenta registrar su resultado después de que otra recuperó la reserva
-- **THEN** recibe 409 y no altera el estado, el recuento ni la auditoría
+- **WHEN** un trabajador intenta registrar su resultado después de que otro recuperó la reserva
+- **THEN** se descarta y no altera el estado, el recuento ni la auditoría
 
 #### Scenario: Fallo de auditoría
 - **WHEN** no se puede registrar el resultado de un intento
