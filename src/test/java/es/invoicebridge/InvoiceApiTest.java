@@ -1,6 +1,8 @@
 package es.invoicebridge;
 
-import java.time.OffsetDateTime;
+import es.invoicebridge.integrations.api.Provider;
+import es.invoicebridge.invoices.internal.QueueDriver;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
@@ -10,35 +12,41 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import tools.jackson.databind.ObjectMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.http.HttpHeaders.AUTHORIZATION;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:bridge;MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
         "spring.datasource.username=sa",
-        "spring.datasource.password="
+        "spring.datasource.password=",
+        "bridge.delivery.workers=0"
 })
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
-@Import(JwtIssuer.class)
+@Import({JwtIssuer.class, QueueDriver.class})
 class InvoiceApiTest {
     private final JwtIssuer.Accounts accounts = new JwtIssuer.Accounts();
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper mapper;
     @Autowired JdbcTemplate jdbc;
+    @Autowired QueueDriver queue;
 
     @Test
     void listsCreatedCompaniesAndCustomersWithTheirPublicFields() throws Exception {
@@ -94,12 +102,14 @@ class InvoiceApiTest {
         jdbc.execute("alter table operation add constraint reject_recovery_log check "
                 + "(action <> 'SEND_RECOVER_SENT' or resource_id <> " + id + ")");
         try {
-            mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
-                    .andExpect(status().isConflict());
+            send(id, "RECOVER").andExpect(status().isAccepted());
+            assertThat(queue.run(Provider.RECOVER)).isTrue();
+            queue.advance(Duration.ofSeconds(5));
+            assertThatThrownBy(() -> queue.run(Provider.RECOVER)).isInstanceOf(DataIntegrityViolationException.class);
             mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.reader()))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.attempts").value(1))
-                    .andExpect(jsonPath("$.status").value("PENDING"));
+                    .andExpect(jsonPath("$.status").value("PROCESSING"));
             assertThat(jdbc.queryForList(
                     "select action from operation where resource_id = ? and action like 'SEND%'",
                     String.class, id)).containsExactly("SEND_RECOVER_FAILED");
@@ -109,19 +119,17 @@ class InvoiceApiTest {
         // La reserva sigue vigente hasta caducar, igual que si el proceso hubiera caído antes de confirmar.
         String key = "select idempotency_key from delivery where invoice_id = ? and status = 'ACTIVE'";
         var original = jdbc.queryForObject(key, UUID.class, id);
-        mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
-                .andExpect(status().isConflict());
-        assertThat(jdbc.update("update delivery set lease_until = ? where invoice_id = ? and lease_until is not null",
-                OffsetDateTime.now().minusSeconds(1), id)).isEqualTo(1);
-        mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.attempts").value(3))
-                .andExpect(jsonPath("$.status").value("SENT"));
+        send(id, "RECOVER").andExpect(status().isConflict());
+        assertThat(queue.run(Provider.RECOVER)).isFalse();
+        queue.advance(Duration.ofSeconds(30));
+        // El segundo intento se repite con el mismo ordinal y se cuenta una sola vez.
+        assertThat(queue.run(Provider.RECOVER)).isTrue();
+        assertInvoice(id, "SENT", 2);
         assertThat(jdbc.queryForObject(key.replace("ACTIVE", "SENT"), UUID.class, id)).isEqualTo(original);
         mvc.perform(get("/api/operations").header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.resourceId == " + id +
-                        " && @.action == 'SEND_RECOVER_FAILED')].id", hasSize(2)))
+                        " && @.action == 'SEND_RECOVER_FAILED')].id", hasSize(1)))
                 .andExpect(jsonPath("$[?(@.resourceId == " + id +
                         " && @.action == 'SEND_RECOVER_SENT')].createdAt", hasSize(1)));
     }
@@ -163,9 +171,13 @@ class InvoiceApiTest {
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andReturn().getResponse();
         long id = mapper.readTree(response.getContentAsByteArray()).get("id").asLong();
-        mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"SUCCESS\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("SENT"));
+        send(id, "SUCCESS").andExpect(status().isAccepted())
+                .andExpect(header().string("Location", "/api/invoices/" + id))
+                .andExpect(jsonPath("$.status").value("QUEUED"));
+        // Sin trabajadores se aceptan envíos y nadie los procesa.
+        assertThat(queue.isRunning()).isFalse();
+        assertInvoice(id, "QUEUED", 0);
+        queue.finish();
         mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.reader()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.number").value("N-001"))
@@ -180,23 +192,39 @@ class InvoiceApiTest {
     void persistsFailureAfterThreeAttemptsAndRecordsOperations() throws Exception {
         long customer = customer(company("South"), "south");
         long id = create("/api/invoices", invoice(customer, "S-001", "12.99"));
-        mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"FAIL\"}"))
+        send(id, "FAIL").andExpect(status().isAccepted());
+        queue.finish();
+        mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.admin()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("FAILED"))
                 .andExpect(jsonPath("$.attempts").value(3));
-        mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.admin()))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("FAILED"));
         mvc.perform(get("/api/operations").header(AUTHORIZATION, accounts.admin()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.resourceId == " + id +
+                        " && @.action == 'QUEUE_FAIL' && @.actor == 'admin')]").value(hasSize(1)))
+                .andExpect(jsonPath("$[?(@.resourceId == " + id +
                         " && @.action == 'SEND_FAIL_FAILED' && @.actor == 'admin')]").value(hasSize(3)));
-        mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"SUCCESS\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.attempts").value(4))
-                .andExpect(jsonPath("$.status").value("SENT"));
-        mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"SUCCESS\"}"))
-                .andExpect(status().isConflict());
+        send(id, "SUCCESS").andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.attempts").value(3))
+                .andExpect(jsonPath("$.status").value("QUEUED"));
+        queue.finish();
+        assertInvoice(id, "SENT", 4);
+        send(id, "SUCCESS").andExpect(status().isConflict());
+        assertInvoice(id, "SENT", 4);
+    }
+
+    @Test
+    void localModeLeavesHttpJobsInTheQueue() throws Exception {
+        long id = create("/api/invoices", invoice(customer(company("Modo"), "modo"), "M-001", "12.99"));
+        send(id, "SUCCESS").andExpect(status().isAccepted());
+        // Equivale a que aceptara el trabajo una instancia en modo HTTP con esta misma base.
+        jdbc.update("update delivery set gateway = 'HTTP' where invoice_id = ? and gateway = 'LOCAL'", id);
+        queue.finish();
+        assertInvoice(id, "QUEUED", 0);
+        send(id, "SUCCESS").andExpect(status().isConflict());
+        jdbc.update("update delivery set gateway = 'LOCAL' where invoice_id = ? and next_run_at is not null", id);
+        queue.finish();
+        assertInvoice(id, "SENT", 1);
     }
 
     @Test
@@ -222,6 +250,17 @@ class InvoiceApiTest {
                 .andExpect(status().isBadRequest());
         mvc.perform(write("/api/invoices", invoice(Long.MAX_VALUE, "C-002", "50")))
                 .andExpect(status().isNotFound());
+    }
+
+    private ResultActions send(long id, String provider) throws Exception {
+        return mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"" + provider + "\"}"));
+    }
+
+    private void assertInvoice(long id, String status, int attempts) throws Exception {
+        mvc.perform(get("/api/invoices/{id}", id).header(AUTHORIZATION, accounts.reader()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value(status))
+                .andExpect(jsonPath("$.attempts").value(attempts));
     }
 
     private static final String LINE = """

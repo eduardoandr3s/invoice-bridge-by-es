@@ -14,4 +14,7 @@ interface InvoiceRepository extends JpaRepository<Invoice, Long> {
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     Optional<Invoice> findForSendingByIdAndCompanyIdIn(long id, Set<Long> companies);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    Optional<Invoice> findForDeliveryByIdAndCompanyId(long id, long companyId);
 }

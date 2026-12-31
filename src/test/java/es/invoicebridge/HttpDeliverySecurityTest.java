@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -34,6 +35,7 @@ import tools.jackson.databind.ObjectMapper;
 import static es.invoicebridge.JwtIssuer.bearer;
 import static es.invoicebridge.JwtIssuer.claims;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.springframework.http.HttpHeaders.AUTHORIZATION;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -47,6 +49,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "spring.datasource.password=",
         "bridge.delivery.mode=http",
         "bridge.delivery.http.allow-plaintext=true",
+        "bridge.delivery.retry-delays=0s,0s",
+        "bridge.delivery.poll-interval=20ms",
         "logging.level.es.invoicebridge=TRACE"
 })
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
@@ -119,7 +123,7 @@ class HttpDeliverySecurityTest {
     void sendsOnlyTheContractFieldsWithTheCredentialOfTheAlias() throws Exception {
         long id = invoice("SEC-DATOS");
         String token = accounts.admin();
-        send(token, id, "SUCCESS").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("SENT"));
+        deliver(token, id, "SUCCESS", "SENT", 1);
 
         assertThat(requests).hasSize(1);
         var request = requests.getFirst();
@@ -146,9 +150,9 @@ class HttpDeliverySecurityTest {
     void givesEachProviderItsOwnCredentialAndIdentifiers() throws Exception {
         long id = invoice("SEC-ALIAS");
         reply = new Reply(503, "", Map.of());
-        send(accounts.admin(), id, "FAIL").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("FAILED"));
+        deliver(accounts.admin(), id, "FAIL", "FAILED", 3);
         reply = ACCEPTED;
-        send(accounts.admin(), id, "RECOVER").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("SENT"));
+        deliver(accounts.admin(), id, "RECOVER", "SENT", 4);
 
         assertThat(requests).extracting(Received::path).containsExactly("/FAIL", "/FAIL", "/FAIL", "/RECOVER");
         assertThat(requests).allSatisfy(request -> assertThat(request.header("Authorization"))
@@ -171,7 +175,8 @@ class HttpDeliverySecurityTest {
                 {"provider":"SUCCESS","url":"%s","token":"ajeno","destination":{"url":"%s"}}
                 """.formatted(remoteUrl("/ajeno"), remoteUrl("/ajeno"));
         mvc.perform(post(path(id)).header(AUTHORIZATION, accounts.admin()).header("Idempotency-Key", "ajena")
-                .contentType(APPLICATION_JSON).content(body)).andExpect(status().isOk());
+                .contentType(APPLICATION_JSON).content(body)).andExpect(status().isAccepted());
+        assertFinished(id, "SENT", 1);
         assertThat(requests).singleElement().satisfies(request -> {
             assertThat(request.path()).isEqualTo("/SUCCESS");
             assertThat(request.header("Authorization")).isEqualTo("Bearer " + credential("SUCCESS"));
@@ -184,13 +189,12 @@ class HttpDeliverySecurityTest {
     void doesNotFollowRedirectsNorForwardCredentials(int code) throws Exception {
         long id = invoice("SEC-" + code);
         reply = new Reply(code, "", Map.of("Location", remoteUrl("/otro-destino")));
-        send(accounts.admin(), id, "SUCCESS").andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("FAILED")).andExpect(jsonPath("$.attempts").value(1));
+        deliver(accounts.admin(), id, "SUCCESS", "FAILED", 1);
         assertThat(requests).extracting(Received::path).containsExactly("/SUCCESS");
     }
 
     @Test
-    void checksPermissionsBeforeReservingOrCalling() throws Exception {
+    void checksPermissionsBeforeQueueingOrCalling() throws Exception {
         long id = invoice("SEC-PERMISO");
         send(accounts.reader(), id, "SUCCESS").andExpect(status().isForbidden());
         send(outsider(), id, "SUCCESS").andExpect(status().isNotFound());
@@ -205,7 +209,7 @@ class HttpDeliverySecurityTest {
     void explainsAPendingReconciliationOnlyToAdministratorsOfTheCompany() throws Exception {
         long id = invoice("SEC-CONFLICTO");
         reply = new Reply(200, "{}", Map.of());
-        send(accounts.admin(), id, "SUCCESS").andExpect(status().isOk()).andExpect(jsonPath("$.status").value("FAILED"));
+        deliver(accounts.admin(), id, "SUCCESS", "FAILED", 1);
         var original = requests.getFirst();
 
         String conflict = send(accounts.admin(), id, "RECOVER").andExpect(status().isConflict())
@@ -219,6 +223,7 @@ class HttpDeliverySecurityTest {
                     .andExpect(jsonPath("$.detail").doesNotExist());
         }
         assertThat(requests).hasSize(1);
+        assertThat(jdbc.queryForObject("select count(*) from delivery where next_run_at is not null", Long.class)).isZero();
     }
 
     @Test
@@ -234,8 +239,8 @@ class HttpDeliverySecurityTest {
             long id = invoice("SEC-LOG-" + i);
             token = accounts.admin();
             reply = replies.get(i);
-            var response = send(token, id, "SUCCESS").andExpect(status().isOk()).andReturn().getResponse();
-            assertThat(response.getContentAsString()).doesNotContain(REMOTE_TEXT, "recibo-1");
+            send(token, id, "SUCCESS").andExpect(status().isAccepted());
+            assertThat(finished(id).toString()).doesNotContain(REMOTE_TEXT, "recibo-1");
             assertThat(read("/api/operations").toString()).doesNotContain(REMOTE_TEXT, "recibo-1");
             assertThat(output.getAll()).doesNotContain(token.substring(7));
         }
@@ -252,7 +257,25 @@ class HttpDeliverySecurityTest {
         var invoice = read("/api/invoices/" + id);
         assertThat(invoice.get("status").asString()).isEqualTo("PENDING");
         assertThat(invoice.get("attempts").asInt()).isZero();
-        assertThat(read("/api/operations").toString()).doesNotContain("SEND_");
+        assertThat(read("/api/operations").toString()).doesNotContain("QUEUE_", "SEND_");
+    }
+
+    private void deliver(String token, long id, String provider, String status, int attempts) throws Exception {
+        send(token, id, provider).andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("QUEUED"));
+        assertFinished(id, status, attempts);
+    }
+
+    private void assertFinished(long id, String status, int attempts) throws Exception {
+        var invoice = finished(id);
+        assertThat(invoice.get("status").asString()).isEqualTo(status);
+        assertThat(invoice.get("attempts").asInt()).isEqualTo(attempts);
+    }
+
+    /** Espera a que los trabajadores terminen la solicitud aceptada. */
+    private JsonNode finished(long id) {
+        return await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(20))
+                .until(() -> read("/api/invoices/" + id),
+                        invoice -> Set.of("SENT", "FAILED").contains(invoice.get("status").asString()));
     }
 
     private ResultActions send(String token, long id, String provider) throws Exception {

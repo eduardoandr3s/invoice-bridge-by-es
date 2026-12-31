@@ -8,11 +8,13 @@ import es.invoicebridge.integrations.api.Provider;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import java.math.BigDecimal;
+import java.net.URI;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import java.util.List;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 @Tag(name = "Facturas")
@@ -20,11 +22,11 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/invoices")
 class InvoiceController {
     private final InvoiceService service;
-    private final DeliveryService delivery;
+    private final DeliveryQueue queue;
 
-    InvoiceController(InvoiceService service, DeliveryService delivery) {
+    InvoiceController(InvoiceService service, DeliveryQueue queue) {
         this.service = service;
-        this.delivery = delivery;
+        this.queue = queue;
     }
 
     @Operation(operationId = "listInvoices", summary = "Listar facturas",
@@ -73,12 +75,16 @@ class InvoiceController {
 
     record Send(@NotNull Provider provider) {}
 
-    @Operation(operationId = "sendInvoice", summary = "Enviar al proveedor simulado",
-            description = "Requiere ADMIN. SUCCESS entrega al primer intento, RECOVER al segundo y FAIL agota tres. "
-                    + "El resultado SENT o FAILED se devuelve con 200. Tras FAILED se puede volver a enviar. "
+    @Operation(operationId = "sendInvoice", summary = "Solicitar el envío al proveedor simulado",
+            description = "Requiere ADMIN. Devuelve 202 cuando la solicitud queda guardada. El envío continúa en segundo plano "
+                    + "y su resultado se consulta en la ruta indicada por Location hasta que status sea SENT o FAILED. "
+                    + "SUCCESS entrega al primer intento, RECOVER al segundo y FAIL agota tres. "
+                    + "Tras FAILED se puede volver a enviar. "
                     + "Si el proveedor pudo aceptar la entrega sin confirmarla, solo se admite el mismo proveedor hasta conciliarla.")
     @PostMapping("/{id}/send")
-    InvoiceView send(@PathVariable long id, @Valid @RequestBody Send input) {
-        return delivery.send(id, input.provider());
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    ResponseEntity<InvoiceView> send(@PathVariable long id, @Valid @RequestBody Send input) {
+        var invoice = queue.enqueue(id, input.provider());
+        return ResponseEntity.accepted().location(URI.create("/api/invoices/" + id)).body(invoice);
     }
 }

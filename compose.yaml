@@ -48,6 +48,8 @@ services:
       OIDC_ISSUER: http://127.0.0.1:8180/realms/bridge
       OIDC_JWKS_URI: http://keycloak:8080/realms/bridge/protocol/openid-connect/certs
       DELIVERY_MODE: ${DELIVERY_MODE:-http}
+      DELIVERY_LEASE: ${DELIVERY_LEASE:-30s}
+      DELIVERY_RETRY_DELAYS: ${DELIVERY_RETRY_DELAYS:-5s,30s}
       # HTTP sin TLS solo dentro de las redes internas de los simuladores.
       BRIDGE_DELIVERY_HTTP_ALLOWPLAINTEXT: "true"
       BRIDGE_DELIVERY_HTTP_PROVIDERS_SUCCESS_URL: http://provider-success:8080/deliveries

@@ -44,7 +44,7 @@ final class ApiExamples {
             case "createInvoice" -> INVOICE;
             case "listInvoices" -> List.of(INVOICE);
             case "getInvoice" -> merge(INVOICE, Map.of("lines", List.of(merge(LINE, TOTALS)), "totals", TOTALS));
-            case "sendInvoice" -> merge(INVOICE, Map.of("status", "SENT", "attempts", 2));
+            case "sendInvoice" -> merge(INVOICE, Map.of("status", "QUEUED"));
             case "listOperations" -> List.of(Map.of("id", 1, "createdAt", DATE, "actor", "demo-01",
                     "action", "CREATE_COMPANY", "resourceId", 1));
             default -> throw new IllegalArgumentException("Falta ejemplo de " + operation);

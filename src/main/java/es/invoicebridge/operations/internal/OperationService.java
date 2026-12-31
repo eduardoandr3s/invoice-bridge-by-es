@@ -24,8 +24,14 @@ class OperationService implements OperationLog {
     @Override
     @Transactional(propagation = Propagation.MANDATORY)
     public void record(long companyId, String action, long resourceId) {
+        record(companyId, access.subject(), action, resourceId);
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void record(long companyId, String actor, String action, long resourceId) {
         var entry = new Operation();
-        entry.actor = access.subject();
+        entry.actor = actor;
         entry.companyId = companyId;
         entry.action = action;
         entry.resourceId = resourceId;

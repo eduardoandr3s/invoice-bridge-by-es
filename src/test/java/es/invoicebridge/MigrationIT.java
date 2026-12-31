@@ -117,6 +117,85 @@ class MigrationIT extends PostgresTestSupport {
         assertThat(jdbc.queryForObject("select count(*) from delivery", Long.class)).isEqualTo(3L);
     }
 
+    @Test
+    void queuesDeliveriesOnlyWithConsistentDataAndKeepsThoseOfV4() {
+        var source = new DriverManagerDataSource(database.getJdbcUrl() + "&currentSchema=v4",
+                database.getUsername(), database.getPassword());
+        var flyway = Flyway.configure().dataSource(source).schemas("v4");
+        flyway.target("4").load().migrate();
+        var jdbc = new JdbcTemplate(source);
+        long company = jdbc.queryForObject("insert into company(name) values ('V4') returning id", Long.class);
+        long other = jdbc.queryForObject("insert into company(name) values ('Otra') returning id", Long.class);
+        long customer = customer(jdbc, company);
+        var invoices = Stream.of("SENT", "FAILED", "PENDING").map(status -> jdbc.queryForObject("""
+                insert into invoice(company_id, customer_id, number, amount, status, attempts, created_at)
+                values (?, ?, ?, 12.10, ?, 1, now()) returning id
+                """, Long.class, company, customer, status, status)).toList();
+        long sent = invoices.getFirst();
+        long failed = invoices.get(1);
+        long interrupted = invoices.getLast();
+        insert(jdbc, sent, null, "SUCCESS", "SENT", "r-1");
+        insert(jdbc, failed, null, "FAIL", "FAILED", null);
+        insert(jdbc, interrupted, interrupted, "SUCCESS", "ACTIVE", null);
+        jdbc.update("update delivery set lease_until = now() + interval '30 seconds' where status = 'ACTIVE'");
+        var before = jdbc.queryForList("select * from delivery order by id");
+        var billed = jdbc.queryForList("select * from invoice order by id");
+
+        var latest = flyway.target("latest").load();
+        latest.migrate();
+        latest.validate();
+        assertThat(latest.info().pending()).isEmpty();
+        assertThat(jdbc.queryForList("select * from invoice order by id")).isEqualTo(billed);
+        var after = jdbc.queryForList("select * from delivery order by id");
+        assertThat(after).allSatisfy(row -> assertThat(row).containsEntry("attempt", 0)
+                .containsEntry("company_id", null).containsEntry("actor", null).containsEntry("next_run_at", null));
+        after.forEach(row -> row.keySet().removeAll(List.of("attempt", "company_id", "actor", "next_run_at")));
+        assertThat(after).isEqualTo(before);
+
+        // Sin empresa, sin sujeto, sin ordinal o con la empresa de otra factura no se puede programar.
+        rejectsJob(jdbc, interrupted, null, "admin", 1, "delivery_queue_check");
+        rejectsJob(jdbc, interrupted, company, null, 1, "delivery_queue_check");
+        rejectsJob(jdbc, interrupted, company, "admin", 0, "delivery_queue_check");
+        rejectsJob(jdbc, interrupted, company, "admin", 4, "delivery_attempt_check");
+        rejectsJob(jdbc, interrupted, company, "admin", -1, "delivery_attempt_check");
+        rejectsJob(jdbc, interrupted, other, "admin", 1, "delivery_company_fk");
+        rejectsJob(jdbc, sent, company, "admin", 1, "delivery_queue_check");
+        rejectsJob(jdbc, failed, company, "admin", 1, "delivery_queue_check");
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            assertThat(schedule(jdbc, interrupted, company, "admin", attempt)).isEqualTo(1);
+        }
+        for (String invalid : List.of("company_id = null", "company_id = " + other, "actor = null", "attempt = 0",
+                "status = 'FAILED', active_invoice_id = null")) {
+            assertThatThrownBy(() -> jdbc.update("update delivery set " + invalid + " where invoice_id = ?", interrupted))
+                    .as(invalid).isInstanceOf(DataIntegrityViolationException.class);
+        }
+
+        // Con la cola vacía, la versión anterior puede volver a escribir sin conocer las columnas nuevas.
+        jdbc.update("update delivery set next_run_at = null where invoice_id = ?", interrupted);
+        String reserve = "update delivery set status = 'ACTIVE', active_invoice_id = invoice_id, uncertain = false, "
+                + "reservation = reservation + 1, lease_until = now() + interval '30 seconds' where invoice_id = ?";
+        String close = "update delivery set status = ?, receipt_id = ?, active_invoice_id = null, lease_until = null "
+                + "where invoice_id = ? and status = 'ACTIVE'";
+        assertThat(jdbc.update(close, "SENT", "r-2", interrupted)).isEqualTo(1);
+        assertThat(jdbc.update(reserve, failed)).isEqualTo(1);
+        assertThat(jdbc.update(close, "FAILED", null, failed)).isEqualTo(1);
+        insert(jdbc, failed, failed, "SUCCESS", "ACTIVE", null);
+        assertThat(jdbc.queryForList("select status from delivery order by id", String.class))
+                .containsExactly("SENT", "FAILED", "SENT", "ACTIVE");
+    }
+
+    private static void rejectsJob(JdbcTemplate jdbc, long invoice, Long company, String actor, int attempt, String constraint) {
+        assertThatThrownBy(() -> schedule(jdbc, invoice, company, actor, attempt))
+                .isInstanceOf(DataIntegrityViolationException.class).hasMessageContaining(constraint);
+    }
+
+    private static int schedule(JdbcTemplate jdbc, long invoice, Long company, String actor, int attempt) {
+        return jdbc.update("""
+                update delivery set company_id = ?, actor = ?, attempt = ?, next_run_at = now(), lease_until = null
+                where invoice_id = ?
+                """, company, actor, attempt, invoice);
+    }
+
     private static void rejects(JdbcTemplate jdbc, long invoice, Long active, String provider, String status, String receipt) {
         assertThatThrownBy(() -> insert(jdbc, invoice, active, provider, status, receipt))
                 .isInstanceOf(DataIntegrityViolationException.class);

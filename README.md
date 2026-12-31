@@ -49,11 +49,12 @@ crear companies '{"name":"Taller Norte"}' "$platform"
 crear customers '{"companyId":1,"name":"Librería Sur","email":"sur@example.org"}'
 crear invoices '{"customerId":1,"number":"F-001","amount":42.75}'
 crear invoices/1/send '{"provider":"RECOVER"}'
+sleep 10
 consulta "$reader" "$api/invoices/1"
 consulta "$reader" "$api/operations"
 ```
 
-La factura pasa de `PENDING` a `SENT` tras dos intentos. El historial incluye las tres altas, el intento fallido y la entrega.
+El envío responde `QUEUED` y termina en segundo plano. La factura llega a `SENT` tras dos intentos separados por cinco segundos. El historial incluye las tres altas, la solicitud de envío, el intento fallido y la entrega.
 
 | Ruta bajo /api | Métodos | Función |
 | --- | --- | --- |
@@ -61,12 +62,47 @@ La factura pasa de `PENDING` a `SENT` tras dos intentos. El historial incluye la
 | /customers | GET, POST | Listar y crear clientes de una empresa |
 | /invoices | GET, POST | Listar y crear facturas por cliente |
 | /invoices/{id} | GET | Consultar estado, importe, intentos y desglose disponible |
-| /invoices/{id}/send | POST | Ejecutar hasta tres intentos inmediatos |
+| /invoices/{id}/send | POST | Solicitar un envío de hasta tres intentos |
 | /operations | GET | Consultar acciones, actor, recurso y fecha |
 
 Los importes son positivos en EUR con hasta dos decimales. El número es único por empresa. Las altas devuelven 201. Un dato inválido devuelve 400, una referencia inexistente 404 y un número duplicado o reenvío de una factura enviada 409.
 
-Los proveedores simulados son `SUCCESS` (éxito inmediato), `RECOVER` (éxito al segundo intento) y `FAIL` (tres fallos). El POST de envío devuelve 200 con el resultado del procesamiento. Comprueba el campo `status` para saber si hubo entrega. Tras `FAILED` se puede volver a solicitar el envío. Una reserva por factura impide envíos simultáneos y la segunda petición recibe 409.
+Los proveedores simulados son `SUCCESS` (éxito inmediato), `RECOVER` (éxito al segundo intento) y `FAIL` (tres fallos).
+
+## Envío en segundo plano
+
+`POST /api/invoices/{id}/send` devuelve 202 cuando la solicitud queda guardada, con la factura en `QUEUED` y la ruta de consulta en `Location`. Consulta esa ruta hasta que `status` sea `SENT` o `FAILED`. Una aceptación no garantiza la entrega.
+
+| Estado | Significado | Admite otro envío |
+| --- | --- | --- |
+| `PENDING` | Sin envíos completados | Sí |
+| `QUEUED` | Solicitud guardada, a la espera del primer intento | No, 409 |
+| `PROCESSING` | Intento en curso | No, 409 |
+| `RETRY_WAIT` | Intento fallido con otro programado | No, 409 |
+| `SENT` | Entregada | No, 409 |
+| `FAILED` | Solicitud terminada sin confirmar la entrega | Sí |
+
+Cada solicitud hace hasta tres intentos. El segundo espera cinco segundos y el tercero treinta. `attempts` acumula los intentos de todas las solicitudes. El historial guarda la solicitud como `QUEUE_<alias>` y cada intento como `SEND_<alias>_<resultado>`, a nombre de quien pidió el envío aunque su token ya haya caducado.
+
+La cola está en PostgreSQL y varias instancias pueden compartirla. Cada proveedor tiene sus propios hilos, de modo que la lentitud de uno no retrasa a los demás. Si la API se detiene durante un intento, este se repite con la misma clave cuando vence su reserva. Mantén sincronizados los relojes de las instancias.
+
+| Propiedad | Valor predeterminado | Uso |
+| --- | --- | --- |
+| `bridge.delivery.lease` o `DELIVERY_LEASE` | `30s` | Duración de la reserva de un intento. Debe superar su plazo máximo |
+| `bridge.delivery.retry-delays` o `DELIVERY_RETRY_DELAYS` | `5s,30s` | Esperas antes del segundo y el tercer intento |
+| `bridge.delivery.workers` | `2` | Hilos por proveedor en cada instancia. Con `0` acepta solicitudes sin procesarlas. Con más de tres, amplía también las conexiones a la base |
+| `bridge.delivery.poll-interval` | `1s` | Frecuencia de consulta de la cola |
+
+### Actualizar desde el envío síncrono
+
+Detén la versión anterior antes de arrancar esta, que aplica la migración V5. Un envío que quedó a medias no se reanuda solo. Repítelo al mismo proveedor cuando venza su reserva para recuperarlo con su clave original.
+
+Para volver a la versión anterior, bloquea la entrada de envíos, espera a que esta consulta devuelva cero y cambia de versión. No llegará a cero con `bridge.delivery.workers=0` ni si quedan trabajos de otro modo de entrega.
+
+```bash
+docker compose exec db psql -U bridge -d bridge -Atc \
+  "select count(*) from delivery where next_run_at is not null"
+```
 
 ## Entrega HTTP
 
@@ -81,31 +117,30 @@ Compose inicia tres instancias de [simulator](simulator/provider.py), una por al
 | Propiedad | Valor predeterminado | Uso |
 | --- | --- | --- |
 | `bridge.delivery.mode` o `DELIVERY_MODE` | `local`, `http` en Compose | `local` resuelve en memoria y sirve para pruebas rápidas |
-| `bridge.delivery.lease` | `30s` | Duración de la reserva. Debe superar el plazo de un intento |
 | `bridge.delivery.http.connect-timeout` | `1s` | Plazo de conexión |
 | `bridge.delivery.http.response-timeout` | `3s` | Plazo adicional para recibir la respuesta completa |
 | `bridge.delivery.http.max-response-size` | `64KB` | Tamaño máximo de una aceptación |
 | `bridge.delivery.http.allow-plaintext` | `false`, `true` en Compose | Permite destinos sin TLS en una red aislada |
 | `bridge.delivery.http.providers.<alias>.url` y `.token` | Sin valor | Destino y credencial, obligatorios para los tres alias |
 
-Cada solicitud hace hasta tres intentos inmediatos ante fallos de conexión, timeouts, 408, 429 y 5xx. Otros 4xx y las redirecciones terminan el envío sin reintentos. Cada intento se guarda con su auditoría antes de iniciar el siguiente.
+Los fallos de conexión, los timeouts, 408, 429 y 5xx se reintentan. Otros 4xx y las redirecciones terminan el envío sin reintentos. Cada intento se guarda con su auditoría antes de programar el siguiente.
 
 ### Conciliar un envío incierto
 
-Tras un timeout, una conexión cortada, un 409 del proveedor o una respuesta ilegible, el proveedor pudo aceptar la factura. El envío termina en `FAILED` y el historial muestra `SEND_<alias>_UNCERTAIN`. Vuelve a enviarla al mismo proveedor para recuperar el recibo original con la misma clave. Otro proveedor devuelve 409 hasta entonces. Si la API se detiene durante un envío, espera a que venza la reserva y repite la solicitud.
+Tras un timeout, una conexión cortada, un 409 del proveedor o una respuesta ilegible, el proveedor pudo aceptar la factura. El envío termina en `FAILED` y el historial muestra `SEND_<alias>_UNCERTAIN`. Vuelve a enviarla al mismo proveedor para recuperar el recibo original con la misma clave. Otro proveedor devuelve 409 hasta entonces.
 
-Antes de cambiar `DELIVERY_MODE`, comprueba que no quedan entregas activas. Las pendientes solo pueden continuar en el modo en que se iniciaron.
+Antes de cambiar `DELIVERY_MODE`, comprueba que no quedan entregas activas. Las que tienen `next_run_at` siguen en la cola y las demás esperan conciliación. Ambas solo pueden continuar en el modo en que se iniciaron.
 
 ```bash
 docker compose exec db psql -U bridge -d bridge -c \
-  "select id, invoice_id, provider, gateway, idempotency_key, lease_until from delivery where status='ACTIVE'"
+  "select id, invoice_id, provider, gateway, idempotency_key, next_run_at, lease_until from delivery where status='ACTIVE'"
 ```
 
-Si el proveedor confirma que no existe recibo para una clave y no va a aceptarla, un operador puede cerrar esa entrega para permitir otro proveedor. Hazlo solo con la reserva vencida y sustituye `<id>` por el de la entrega.
+Si el proveedor confirma que no existe recibo para una clave y no va a aceptarla, un operador puede cerrar esa entrega para permitir otro proveedor. Sustituye `<id>` por el de la entrega. La consulta no modifica envíos que sigan en la cola.
 
 ```sql
 update delivery set status='FAILED', active_invoice_id=null, uncertain=false, lease_until=null
-where id=<id> and status='ACTIVE' and (lease_until is null or lease_until < now());
+where id=<id> and status='ACTIVE' and next_run_at is null and (lease_until is null or lease_until < now());
 ```
 
 ## Facturas con líneas
@@ -154,7 +189,7 @@ El permiso de plataforma permite crear empresas. El emisor asigna después cada 
 
 ## Referencia de la API
 
-El [contrato OpenAPI 3.1](docs/openapi.json) describe las nueve operaciones, los permisos por empresa, las dos formas de alta de facturas y el envío síncrono. El servidor relativo `/` evita fijar el host de desarrollo. Los ejemplos contienen datos sintéticos.
+El [contrato OpenAPI 3.1](docs/openapi.json) describe las nueve operaciones, los permisos por empresa, las dos formas de alta de facturas y el envío en segundo plano. El servidor relativo `/` evita fijar el host de desarrollo. Los ejemplos contienen datos sintéticos.
 
 ### Consultar Swagger UI
 
@@ -189,14 +224,14 @@ La verificación compara el JSON con la referencia, contrasta los métodos y rut
 
 - Con JDK 21, ejecuta `./mvnw test` para las pruebas rápidas de Surefire con JUnit, Mockito, ArchUnit y MockMvc sobre H2. No requieren Docker.
 - Con JDK 21 y Docker en marcha, ejecuta `./mvnw verify`. Además de las pruebas rápidas, Failsafe ejecuta las clases `*IT` con Testcontainers y PostgreSQL 17. Usa puertos dinámicos y credenciales temporales, sin depender de Compose ni de un archivo `.env`.
-- Con Docker, Bash, OpenSSL, curl, Python 3 y los puertos 8080 y 8180 libres, ejecuta `./scripts/smoke.sh`. Crea un proyecto Compose temporal en modo HTTP, compara los recibos de cada simulador con los confirmados por la API y elimina sus contenedores y volúmenes al salir.
+- Con Docker, Bash, OpenSSL, curl, Python 3 y los puertos 8080 y 8180 libres, ejecuta `./scripts/smoke.sh`. Crea un proyecto Compose temporal en modo HTTP, compara los recibos de cada simulador con los confirmados por la API, interrumpe la API durante un envío para comprobar que se recupera y elimina sus contenedores y volúmenes al salir.
 - El cambio [invoice-mvp](openspec/changes/archive/2026-12-31-invoice-mvp/proposal.md) contiene la propuesta, el diseño, los requisitos y las tareas. Valida la [especificación vigente](openspec/specs/billing/spec.md) con `openspec validate billing --type spec --strict`. Para otra funcionalidad usa `openspec new change nombre-del-cambio`.
 
 ### Integración continua
 
 El [workflow de verificación](.github/workflows/verify.yml) ejecuta `./mvnw -B verify` con Temurin 21 en cada pull request y push a `main`. Solo los pushes a `main` usan la caché Maven. El artefacto `resultados-*` conserva durante siete días un resumen por clase, sin propiedades del entorno, trazas ni mensajes de error. Para generarlo localmente usa `python3 -I scripts/test-summary.py`.
 
-La suite comprueba la instalación limpia de Flyway, la conservación de datos desde V1, la unicidad por empresa, la reversión de intentos, la exclusión de envíos simultáneos y la entrega HTTP contra el simulador real. Cada clase inicia PostgreSQL en un contenedor nuevo. El Dockerfile ejecuta `package`, que termina antes de la fase de integración y permite construir la imagen sin acceso al motor Docker desde el contenedor.
+La suite comprueba la instalación limpia de Flyway, la conservación de datos desde V1, la unicidad por empresa, la reversión de intentos, la exclusión de envíos simultáneos, la cola con varios trabajadores y la entrega HTTP contra el simulador real. Cada clase inicia PostgreSQL en un contenedor nuevo. El Dockerfile ejecuta `package`, que termina antes de la fase de integración y permite construir la imagen sin acceso al motor Docker desde el contenedor.
 
 Si falla la verificación, revisa `target/surefire-reports` y `target/failsafe-reports`. Comprueba con `docker info` que el usuario puede acceder al motor y que se pueden descargar las imágenes de PostgreSQL, Python y Testcontainers. Si Failsafe no encuentra pruebas, revisa el sufijo `IT` de las clases bajo `src/test/java`. La ausencia de pruebas de integración provoca un fallo de la verificación.
 
@@ -214,9 +249,9 @@ InvoiceBridge se despliega como un único JAR y utiliza una base de datos. Cada 
 | `customers` | `CustomerDirectory` resuelve el cliente y su empresa | companies, operations, security |
 | `invoices` | La creación y el envío se exponen por HTTP | customers, integrations, operations, security |
 | `integrations` | `DeliveryGateway` ejecuta un intento y clasifica el resultado, en memoria o por HTTP | Ninguna |
-| `operations` | `OperationLog` registra una acción del usuario autenticado | security |
+| `operations` | `OperationLog` registra una acción del usuario autenticado o de quien la autorizó antes | security |
 | `security` | `CompanyAccess` resuelve el sujeto y sus permisos | Ninguna |
 
-El paquete `security` valida JWT y resuelve las membresías y `web` traduce conflictos de integridad a HTTP 409. Los servicios abren la transacción de escritura. El registro de operaciones requiere esa misma transacción, de modo que un error al guardar el historial revierte el cambio. El envío reserva la entrega y registra cada intento en transacciones separadas de la llamada al proveedor. Los fallos del proveedor también se guardan.
+El paquete `security` valida JWT y resuelve las membresías y `web` traduce conflictos de integridad a HTTP 409. Los servicios abren la transacción de escritura. El registro de operaciones requiere esa misma transacción, de modo que un error al guardar el historial revierte el cambio. La solicitud de envío guarda el trabajo y un hilo en segundo plano reserva la entrega y registra cada intento en transacciones separadas de la llamada al proveedor. Los fallos del proveedor también se guardan.
 
-[ArchitectureTest](src/test/java/es/invoicebridge/ArchitectureTest.java) verifica los límites de los módulos y la ausencia de ciclos con ArchUnit. La prueba de Docker también lanza dos envíos simultáneos de una misma factura en PostgreSQL y comprueba que solo uno se registra como entregado.
+[ArchitectureTest](src/test/java/es/invoicebridge/ArchitectureTest.java) verifica los límites de los módulos y la ausencia de ciclos con ArchUnit. La prueba de Docker también lanza dos envíos simultáneos de una misma factura en PostgreSQL y comprueba que solo uno se acepta y se entrega.

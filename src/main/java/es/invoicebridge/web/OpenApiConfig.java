@@ -68,7 +68,8 @@ class OpenApiConfig {
             Schema<?> model = schemas.get(name);
             model.getProperties().get("amount").setMinimum(new BigDecimal("0.01"));
             if (model.getProperties().containsKey("status")) {
-                model.addProperty("status", new StringSchema()._enum(List.of("PENDING", "SENT", "FAILED")));
+                model.addProperty("status", new StringSchema()._enum(
+                        List.of("PENDING", "QUEUED", "PROCESSING", "RETRY_WAIT", "SENT", "FAILED")));
             }
         }
     }

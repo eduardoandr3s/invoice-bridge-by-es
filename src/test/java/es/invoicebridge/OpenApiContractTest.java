@@ -2,6 +2,7 @@ package es.invoicebridge;
 
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.dialect.Dialects;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -24,6 +25,7 @@ import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.springframework.http.HttpHeaders.AUTHORIZATION;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -109,8 +111,17 @@ class OpenApiContractTest {
                     assertThat(codes).as(id).contains("404");
                 }
                 if (id.equals("createInvoice")) assertThat(codes).contains("409", "413");
-                if (id.equals("sendInvoice")) assertThat(codes).contains("409");
+                if (id.equals("sendInvoice")) assertThat(codes).contains("202", "409").doesNotContain("200");
             }
+        }
+    }
+
+    @Test
+    void publishesEveryInvoiceStatus() {
+        for (String schema : List.of("InvoiceView", "InvoiceDetail")) {
+            assertThat(document.requiredAt("/components/schemas/" + schema + "/properties/status/enum").valueStream()
+                    .map(JsonNode::asString)).as(schema)
+                    .containsExactlyInAnyOrder("PENDING", "QUEUED", "PROCESSING", "RETRY_WAIT", "SENT", "FAILED");
         }
     }
 
@@ -123,7 +134,9 @@ class OpenApiContractTest {
         var lines = submit(INVOICES, "lines", customer, 201);
         assertThat(fetch(DETAIL, amount).has("lines")).isFalse();
         assertThat(fetch(DETAIL, lines).required("lines").size()).isPositive();
-        assertThat(submit(SEND, "send", lines, 200)).isEqualTo(lines);
+        assertThat(submit(SEND, "send", lines, 202)).isEqualTo(lines);
+        // El trabajador real completa el envío. Cada estado consultado debe cumplir el contrato.
+        await().atMost(Duration.ofSeconds(20)).until(() -> fetch(DETAIL, lines).required("status").asString(), "SENT"::equals);
         for (String list : List.of("/api/companies", "/api/customers", INVOICES, "/api/operations")) {
             assertThat(fetch(list).size()).as(list).isPositive();
         }
@@ -139,7 +152,13 @@ class OpenApiContractTest {
         var response = mvc.perform(post(path, id).header(AUTHORIZATION, accounts.admin())
                         .contentType(APPLICATION_JSON).content(mapper.writeValueAsBytes(example)))
                 .andExpect(status().is(expected)).andReturn().getResponse();
-        return validateResponse(operation, expected, response.getContentAsByteArray()).required("id").asLong();
+        long created = validateResponse(operation, expected, response.getContentAsByteArray()).required("id").asLong();
+        if (path.equals(SEND)) {
+            var location = operation.requiredAt("/responses/202/headers/Location/schema");
+            assertThat(location.required("example").asString()).matches("/api/invoices/\\d+");
+            assertThat(response.getHeader("Location")).isEqualTo("/api/invoices/" + created);
+        }
+        return created;
     }
 
     private JsonNode fetch(String path, Object... parameters) throws Exception {

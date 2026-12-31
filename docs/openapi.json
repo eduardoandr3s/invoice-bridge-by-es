@@ -32,7 +32,7 @@
                 }
               }
             },
-            "description" : "Consulta o procesamiento completado"
+            "description" : "Consulta completada"
           },
           "401" : {
             "description" : "JWT ausente, caducado o no válido",
@@ -138,7 +138,7 @@
                 }
               }
             },
-            "description" : "Consulta o procesamiento completado"
+            "description" : "Consulta completada"
           },
           "401" : {
             "description" : "JWT ausente, caducado o no válido",
@@ -262,7 +262,7 @@
                 }
               }
             },
-            "description" : "Consulta o procesamiento completado"
+            "description" : "Consulta completada"
           },
           "401" : {
             "description" : "JWT ausente, caducado o no válido",
@@ -450,7 +450,7 @@
                 }
               }
             },
-            "description" : "Consulta o procesamiento completado"
+            "description" : "Consulta completada"
           },
           "400" : {
             "content" : {
@@ -490,7 +490,7 @@
     },
     "/api/invoices/{id}/send" : {
       "post" : {
-        "description" : "Requiere ADMIN. SUCCESS entrega al primer intento, RECOVER al segundo y FAIL agota tres. El resultado SENT o FAILED se devuelve con 200. Tras FAILED se puede volver a enviar. Si el proveedor pudo aceptar la entrega sin confirmarla, solo se admite el mismo proveedor hasta conciliarla.",
+        "description" : "Requiere ADMIN. Devuelve 202 cuando la solicitud queda guardada. El envío continúa en segundo plano y su resultado se consulta en la ruta indicada por Location hasta que status sea SENT o FAILED. SUCCESS entrega al primer intento, RECOVER al segundo y FAIL agota tres. Tras FAILED se puede volver a enviar. Si el proveedor pudo aceptar la entrega sin confirmarla, solo se admite el mismo proveedor hasta conciliarla.",
         "operationId" : "sendInvoice",
         "parameters" : [ {
           "in" : "path",
@@ -519,25 +519,34 @@
           "required" : true
         },
         "responses" : {
-          "200" : {
+          "202" : {
             "content" : {
               "application/json" : {
                 "example" : {
                   "amount" : 21.78,
-                  "attempts" : 2,
+                  "attempts" : 0,
                   "companyId" : 1,
                   "createdAt" : "2026-01-15T10:00:00Z",
                   "customerId" : 1,
                   "id" : 2,
                   "number" : "F-002",
-                  "status" : "SENT"
+                  "status" : "QUEUED"
                 },
                 "schema" : {
                   "$ref" : "#/components/schemas/InvoiceView"
                 }
               }
             },
-            "description" : "Consulta o procesamiento completado"
+            "description" : "Solicitud de envío guardada",
+            "headers" : {
+              "Location" : {
+                "description" : "Detalle de la factura",
+                "schema" : {
+                  "type" : "string",
+                  "example" : "/api/invoices/2"
+                }
+              }
+            }
           },
           "400" : {
             "content" : {
@@ -581,13 +590,13 @@
                 }
               }
             },
-            "description" : "Factura ya enviada, envío en curso o pendiente de conciliar con otro proveedor"
+            "description" : "Factura ya enviada, con un envío en curso o pendiente de conciliar con otro proveedor"
           },
           "415" : {
             "description" : "Se requiere Content-Type: application/json"
           }
         },
-        "summary" : "Enviar al proveedor simulado",
+        "summary" : "Solicitar el envío al proveedor simulado",
         "tags" : [ "Facturas" ]
       }
     },
@@ -614,7 +623,7 @@
                 }
               }
             },
-            "description" : "Consulta o procesamiento completado"
+            "description" : "Consulta completada"
           },
           "401" : {
             "description" : "JWT ausente, caducado o no válido",
@@ -822,7 +831,7 @@
           },
           "status" : {
             "type" : "string",
-            "enum" : [ "PENDING", "SENT", "FAILED" ]
+            "enum" : [ "PENDING", "QUEUED", "PROCESSING", "RETRY_WAIT", "SENT", "FAILED" ]
           },
           "totals" : {
             "$ref" : "#/components/schemas/Amounts"
@@ -904,7 +913,7 @@
           },
           "status" : {
             "type" : "string",
-            "enum" : [ "PENDING", "SENT", "FAILED" ]
+            "enum" : [ "PENDING", "QUEUED", "PROCESSING", "RETRY_WAIT", "SENT", "FAILED" ]
           }
         },
         "required" : [ "amount", "attempts", "companyId", "createdAt", "customerId", "id", "number", "status" ]

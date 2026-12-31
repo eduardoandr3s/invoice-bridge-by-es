@@ -3,6 +3,7 @@ package es.invoicebridge;
 import com.github.dockerjava.api.model.ExposedPort;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import es.invoicebridge.invoices.internal.QueueDriver;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -12,6 +13,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,10 +21,10 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -49,10 +51,13 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-/** Entrega de extremo a extremo con PostgreSQL y la imagen real de los simuladores. */
-@SpringBootTest(properties = {"bridge.delivery.mode=http", "bridge.delivery.http.allow-plaintext=true"})
+/** Entrega de extremo a extremo con PostgreSQL, la imagen real de los simuladores y los trabajadores en marcha. */
+@SpringBootTest(properties = {"bridge.delivery.mode=http", "bridge.delivery.http.allow-plaintext=true",
+        // Las pruebas que retienen llamadas no deben agotar el plazo del proveedor en un equipo lento.
+        "bridge.delivery.http.response-timeout=15s",
+        "bridge.delivery.retry-delays=0s,0s", "bridge.delivery.poll-interval=50ms"})
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
-@Import(JwtIssuer.class)
+@Import({JwtIssuer.class, QueueDriver.class})
 class HttpDeliveryIT extends PostgresTestSupport {
     private static final ImageFromDockerfile IMAGE = new ImageFromDockerfile()
             .withFileFromPath(".", Path.of("simulator"));
@@ -79,6 +84,7 @@ class HttpDeliveryIT extends PostgresTestSupport {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper mapper;
     @Autowired JdbcTemplate jdbc;
+    @Autowired QueueDriver queue;
     private long customer;
 
     @BeforeEach
@@ -88,6 +94,12 @@ class HttpDeliveryIT extends PostgresTestSupport {
         accounts.include(company);
         customer = create("/api/customers",
                 "{\"companyId\":" + company + ",\"name\":\"Cliente\",\"email\":\"cliente@example.org\"}");
+        queue.start();
+    }
+
+    @AfterEach
+    void stopWorkers() {
+        queue.stop();
     }
 
     @AfterAll
@@ -109,7 +121,7 @@ class HttpDeliveryIT extends PostgresTestSupport {
 
         long recovered = invoice("F-2");
         expect(recovered, "RECOVER", "SENT", 2);
-        assertThat(actions(recovered)).containsExactly("SEND_RECOVER_FAILED", "SEND_RECOVER_SENT");
+        assertThat(actions(recovered)).containsExactly("QUEUE_RECOVER", "SEND_RECOVER_FAILED", "SEND_RECOVER_SENT");
         assertConfirmed(recovered, recover);
 
         long failed = invoice("F-3");
@@ -119,7 +131,8 @@ class HttpDeliveryIT extends PostgresTestSupport {
         // FAIL no vuelve a iniciarse. Ninguna otra prueba de esta clase lo necesita.
         fail.stop();
         expect(failed, "FAIL", "FAILED", 6);
-        assertThat(actions(failed)).hasSize(6).containsOnly("SEND_FAIL_FAILED");
+        assertThat(actions(failed)).containsExactly("QUEUE_FAIL", "SEND_FAIL_FAILED", "SEND_FAIL_FAILED", "SEND_FAIL_FAILED",
+                "QUEUE_FAIL", "SEND_FAIL_FAILED", "SEND_FAIL_FAILED", "SEND_FAIL_FAILED");
         expect(failed, "SUCCESS", "SENT", 7);
         assertThat(jdbc.queryForObject("select receipt_id from delivery where invoice_id=? and provider='SUCCESS'",
                 String.class, failed)).isIn(success.receipts().values());
@@ -130,7 +143,7 @@ class HttpDeliveryIT extends PostgresTestSupport {
         long id = invoice("F-1");
         relay.losses.set(1);
         expect(id, "SUCCESS", "SENT", 2);
-        assertThat(actions(id)).containsExactly("SEND_SUCCESS_UNCERTAIN", "SEND_SUCCESS_SENT");
+        assertThat(actions(id)).containsExactly("QUEUE_SUCCESS", "SEND_SUCCESS_UNCERTAIN", "SEND_SUCCESS_SENT");
         assertThat(relay.statuses).containsExactly(201, 200);
         assertConfirmed(id, success);
         assertSameDelivery(2);
@@ -141,7 +154,8 @@ class HttpDeliveryIT extends PostgresTestSupport {
         long id = invoice("F-1");
         relay.losses.set(3);
         expect(id, "SUCCESS", "FAILED", 3);
-        assertThat(actions(id)).hasSize(3).containsOnly("SEND_SUCCESS_UNCERTAIN");
+        assertThat(actions(id)).containsExactly("QUEUE_SUCCESS", "SEND_SUCCESS_UNCERTAIN", "SEND_SUCCESS_UNCERTAIN",
+                "SEND_SUCCESS_UNCERTAIN");
         String receipt = success.receipts().get(key(id));
         assertThat(receipt).isNotNull();
         send(id, "RECOVER").andExpect(status().isConflict());
@@ -156,28 +170,59 @@ class HttpDeliveryIT extends PostgresTestSupport {
         assertSameDelivery(4);
     }
 
+    /** Un fallo al registrar la aceptación deja la misma situación que una caída del proceso tras la entrega. */
     @Test
-    void recoversAnAcceptedDeliveryWhoseConfirmationWasNeverRecorded() throws Exception {
+    void recoversAnAcceptedDeliveryWithoutInterventionOnceItsReservationExpires() throws Exception {
         long id = invoice("F-1");
         jdbc.execute("alter table operation add constraint reject_sent check "
                 + "(resource_id <> " + id + " or action <> 'SEND_SUCCESS_SENT')");
         try {
-            send(id, "SUCCESS").andExpect(status().isConflict());
+            send(id, "SUCCESS").andExpect(status().isAccepted());
+            await().atMost(Duration.ofSeconds(15)).until(() -> !relay.statuses.isEmpty());
+            // Parar espera al intento en curso, por lo que el registro ya ha fallado.
+            queue.stop();
         } finally {
             jdbc.execute("alter table operation drop constraint reject_sent");
         }
-        assertInvoice(id, "PENDING", 0);
-        assertThat(actions(id)).isEmpty();
+        assertInvoice(id, "PROCESSING", 0);
+        assertThat(actions(id)).containsExactly("QUEUE_SUCCESS");
         String receipt = success.receipts().get(key(id));
         assertThat(receipt).isNotNull();
-        send(id, "SUCCESS").andExpect(status().isConflict());
+        for (String provider : List.of("SUCCESS", "RECOVER")) {
+            send(id, provider).andExpect(status().isConflict());
+        }
         assertThat(relay.requests).hasSize(1);
 
-        assertThat(jdbc.update("update delivery set lease_until=now() - interval '1 second' "
-                + "where invoice_id=? and lease_until > now()", id)).isEqualTo(1);
-        send(id, "RECOVER").andExpect(status().isConflict());
-        expect(id, "SUCCESS", "SENT", 1);
+        queue.advance(Duration.ofSeconds(30));
+        queue.start();
+        awaitInvoice(id, "SENT", 1);
         assertThat(delivery(id)).containsEntry("receipt_id", receipt);
+        assertThat(actions(id)).containsExactly("QUEUE_SUCCESS", "SEND_SUCCESS_SENT");
+        assertThat(relay.statuses).containsExactly(201, 200);
+        assertSameDelivery(2);
+    }
+
+    @Test
+    void confirmsOnceWhenASlowWorkerLosesItsReservationToAnother() throws Exception {
+        long id = invoice("F-1");
+        int before = success.receipts().size();
+        relay.gate = new CountDownLatch(1);
+        try {
+            send(id, "SUCCESS").andExpect(status().isAccepted());
+            await().atMost(Duration.ofSeconds(15)).until(() -> relay.requests.size() == 1);
+            queue.advance(Duration.ofSeconds(30));
+            await().atMost(Duration.ofSeconds(15)).until(() -> relay.requests.size() == 2);
+        } finally {
+            relay.gate.countDown();
+        }
+        awaitInvoice(id, "SENT", 1);
+        // Parar espera a que termine también el trabajador que perdió la reserva.
+        queue.stop();
+        assertInvoice(id, "SENT", 1);
+        assertThat(actions(id)).containsExactly("QUEUE_SUCCESS", "SEND_SUCCESS_SENT");
+        assertThat(relay.statuses).containsExactlyInAnyOrder(201, 200);
+        assertThat(success.receipts()).hasSize(before + 1);
+        assertConfirmed(id, success);
         assertSameDelivery(2);
     }
 
@@ -192,7 +237,8 @@ class HttpDeliveryIT extends PostgresTestSupport {
         jdbc.update("update invoice set amount=99 where id=?", id);
         expect(id, "SUCCESS", "FAILED", 4);
         assertThat(relay.statuses).endsWith(409);
-        assertThat(actions(id)).hasSize(4).containsOnly("SEND_SUCCESS_UNCERTAIN");
+        assertThat(actions(id)).containsExactly("QUEUE_SUCCESS", "SEND_SUCCESS_UNCERTAIN", "SEND_SUCCESS_UNCERTAIN",
+                "SEND_SUCCESS_UNCERTAIN", "QUEUE_SUCCESS", "SEND_SUCCESS_UNCERTAIN");
         assertThat(success.receipts()).containsEntry(key(id), receipt);
         assertThat(delivery(id)).containsEntry("status", "ACTIVE").containsEntry("uncertain", true);
         send(id, "RECOVER").andExpect(status().isConflict());
@@ -207,25 +253,23 @@ class HttpDeliveryIT extends PostgresTestSupport {
         long id = invoice("F-1");
         int before = success.receipts().size();
         relay.gate = new CountDownLatch(1);
-        try (var workers = Executors.newFixedThreadPool(2)) {
-            var requests = List.of(workers.submit(() -> attempt(id)), workers.submit(() -> attempt(id)));
-            try {
-                // La solicitud aceptada queda esperando al proveedor mientras la otra recibe el conflicto.
-                await().atMost(Duration.ofSeconds(15)).until(() -> !relay.requests.isEmpty()
-                        && requests.stream().filter(Future::isDone).count() == 1);
-                assertInvoice(id, "PENDING", 0);
-                assertThat(jdbc.queryForObject("""
-                        select count(*) from pg_stat_activity
-                        where datname=current_database() and state like 'idle in transaction%'
-                        """, Long.class)).isZero();
-            } finally {
-                relay.gate.countDown();
-            }
-            assertThat(List.of(requests.getFirst().get(15, TimeUnit.SECONDS),
-                    requests.getLast().get(15, TimeUnit.SECONDS))).containsExactlyInAnyOrder(200, 409);
+        try (var clients = Executors.newFixedThreadPool(2)) {
+            var requests = clients.invokeAll(Collections.nCopies(2, () -> attempt(id)), 15, TimeUnit.SECONDS);
+            assertThat(List.of(requests.getFirst().get(), requests.getLast().get())).containsExactlyInAnyOrder(202, 409);
+            // Las dos solicitudes han terminado y el trabajador sigue esperando al proveedor.
+            await().atMost(Duration.ofSeconds(15)).until(() -> !relay.requests.isEmpty());
+            assertInvoice(id, "PROCESSING", 0);
+            // Los demás hilos abren transacciones breves al consultar la cola. Una retenida durante la llamada no terminaría.
+            await().atMost(Duration.ofSeconds(5)).until(() -> jdbc.queryForObject("""
+                    select count(*) from pg_stat_activity
+                    where datname=current_database() and state like 'idle in transaction%'
+                    """, Long.class) == 0);
+            assertThat(relay.statuses).isEmpty();
+        } finally {
+            relay.gate.countDown();
         }
-        assertInvoice(id, "SENT", 1);
-        assertThat(actions(id)).containsExactly("SEND_SUCCESS_SENT");
+        awaitInvoice(id, "SENT", 1);
+        assertThat(actions(id)).containsExactly("QUEUE_SUCCESS", "SEND_SUCCESS_SENT");
         assertThat(relay.requests).hasSize(1);
         assertThat(success.receipts()).hasSize(before + 1);
         assertConfirmed(id, success);
@@ -289,8 +333,8 @@ class HttpDeliveryIT extends PostgresTestSupport {
     }
 
     private List<String> actions(long id) {
-        return jdbc.queryForList("select action from operation where resource_id=? and action like 'SEND%' order by id",
-                String.class, id);
+        return jdbc.queryForList("select action from operation where resource_id=? "
+                + "and action similar to '(QUEUE|SEND)%' order by id", String.class, id);
     }
 
     private long invoice(String number) throws Exception {
@@ -299,8 +343,14 @@ class HttpDeliveryIT extends PostgresTestSupport {
     }
 
     private void expect(long id, String provider, String status, int attempts) throws Exception {
-        send(id, provider).andExpect(status().isOk()).andExpect(jsonPath("$.status").value(status))
-                .andExpect(jsonPath("$.attempts").value(attempts));
+        send(id, provider).andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("QUEUED"));
+        awaitInvoice(id, status, attempts);
+    }
+
+    /** Espera al estado final. Un recuento o un resultado distinto del previsto falla sin agotar el plazo. */
+    private void awaitInvoice(long id, String status, int attempts) {
+        await().atMost(Duration.ofSeconds(30)).until(() -> List.of("SENT", "FAILED").contains(
+                jdbc.queryForObject("select status from invoice where id=?", String.class, id)));
         assertInvoice(id, status, attempts);
     }
 

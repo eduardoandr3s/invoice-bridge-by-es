@@ -16,8 +16,13 @@ final class ApiResponses {
         String id = operation.getOperationId();
         var responses = operation.getResponses();
         boolean create = id.startsWith("create");
-        var success = responses.get(create ? "201" : "200");
-        success.setDescription(create ? "Registro creado" : "Consulta o procesamiento completado");
+        boolean send = "sendInvoice".equals(id);
+        var success = responses.get(create ? "201" : send ? "202" : "200");
+        success.setDescription(create ? "Registro creado" : send ? "Solicitud de envío guardada" : "Consulta completada");
+        if (send) {
+            success.addHeaderObject("Location", new Header().description("Detalle de la factura")
+                    .schema(new StringSchema().example("/api/invoices/2")));
+        }
         success.getContent().get("application/json").setExample(ApiExamples.response(id));
         responses.addApiResponse("401", new ApiResponse().description("JWT ausente, caducado o no válido")
                 .addHeaderObject("WWW-Authenticate", new Header().schema(new StringSchema().example("Bearer"))));
@@ -36,7 +41,7 @@ final class ApiResponses {
                 responses.addApiResponse("409", problem("Número de factura repetido en la empresa"));
                 responses.addApiResponse("413", problem("Cuerpo superior a 256 KiB"));
             }
-            case "sendInvoice" -> responses.addApiResponse("409", problem("Factura ya enviada, envío en curso o pendiente de conciliar con otro proveedor"));
+            case "sendInvoice" -> responses.addApiResponse("409", problem("Factura ya enviada, con un envío en curso o pendiente de conciliar con otro proveedor"));
         }
     }
 

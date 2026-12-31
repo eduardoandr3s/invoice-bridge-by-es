@@ -1,6 +1,7 @@
 package es.invoicebridge;
 
 import com.nimbusds.jose.JWSAlgorithm;
+import es.invoicebridge.invoices.internal.QueueDriver;
 import java.time.Instant;
 import java.util.Date;
 import java.util.List;
@@ -13,6 +14,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
 import org.springframework.context.annotation.Import;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
@@ -33,10 +35,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest(properties = {
         "spring.datasource.url=jdbc:h2:mem:bridge;MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
         "spring.datasource.username=sa",
-        "spring.datasource.password="
+        "spring.datasource.password=",
+        "bridge.delivery.workers=0"
 })
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
-@Import(JwtIssuer.class)
+@Import({JwtIssuer.class, QueueDriver.class})
 class SecurityApiTest {
     private final JwtIssuer.Accounts accounts = new JwtIssuer.Accounts();
     private static final String[] COMPANY = {"id", "name"};
@@ -46,6 +49,7 @@ class SecurityApiTest {
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper mapper;
+    @Autowired QueueDriver queue;
 
     @ParameterizedTest
     @ValueSource(strings = {"/api/companies", "/api/customers", "/api/invoices", "/api/invoices/1/send"})
@@ -78,7 +82,10 @@ class SecurityApiTest {
         String detail = "/api/invoices/" + id;
         write(detail + "/send", """
                 {"provider":"SUCCESS","actor":"reader"}
-                """, 200, INVOICE);
+                """, 202, INVOICE);
+        // Los intentos se ejecutan sin usuario autenticado, dentro de la transacción de esta prueba.
+        assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
+        queue.finish();
 
         readList("/api/companies", COMPANY);
         readList("/api/customers", CUSTOMER);
@@ -88,6 +95,7 @@ class SecurityApiTest {
         assertActor(operations, "CREATE_COMPANY", company);
         assertActor(operations, "CREATE_CUSTOMER", customer);
         assertActor(operations, "CREATE_INVOICE", id);
+        assertActor(operations, "QUEUE_SUCCESS", id);
         assertActor(operations, "SEND_SUCCESS_SENT", id);
     }
 
@@ -171,11 +179,19 @@ class SecurityApiTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.attempts").value(0));
         mvc.perform(post(a.detail() + "/send").header(AUTHORIZATION, mixed)
                         .contentType(APPLICATION_JSON).content("{\"provider\":\"SUCCESS\"}"))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.attempts").value(1));
-        mvc.perform(get("/api/operations").header(AUTHORIZATION, reader))
-                .andExpect(jsonPath("$[?(@.action == 'SEND_SUCCESS_SENT')].actor", contains("editor")));
+                .andExpect(status().isAccepted());
+        queue.finish();
+        mvc.perform(get(a.detail()).header(AUTHORIZATION, mixed))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("SENT"))
+                .andExpect(jsonPath("$.attempts").value(1));
+        mvc.perform(get(b.detail()).header(AUTHORIZATION, mixed))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("PENDING"));
+        for (String action : List.of("QUEUE_SUCCESS", "SEND_SUCCESS_SENT")) {
+            mvc.perform(get("/api/operations").header(AUTHORIZATION, reader))
+                    .andExpect(jsonPath("$[?(@.action == '" + action + "')].actor", contains("editor")));
+        }
         mvc.perform(get("/api/operations").header(AUTHORIZATION, mixed))
-                .andExpect(jsonPath("$.length()").value(7));
+                .andExpect(jsonPath("$.length()").value(8));
     }
 
     private void reject(String token, String path, String json, int code) throws Exception {

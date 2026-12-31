@@ -8,6 +8,9 @@ export READER_SECRET=$(openssl rand -hex 24)
 export PLATFORM_SECRET=$(openssl rand -hex 24)
 export DB_PASSWORD=$(openssl rand -hex 24)
 export DELIVERY_MODE=http
+# Plazos breves para el ensayo. La reserva debe superar los 4 s de un intento.
+export DELIVERY_LEASE=8s
+export DELIVERY_RETRY_DELAYS=1s,2s
 export PROVIDER_SUCCESS_TOKEN=$(openssl rand -hex 24)
 export PROVIDER_FAIL_TOKEN=$(openssl rand -hex 24)
 export PROVIDER_RECOVER_TOKEN=$(openssl rand -hex 24)
@@ -26,21 +29,36 @@ authorized() {
     shift
     curl -q --noproxy '*' -fsS -H @- "$@" <<<"Authorization: Bearer $token"
 }
-for i in {1..60}; do
-    if authorized "$reader" "$base/companies" >/dev/null; then
-        break
-    fi
-    sleep 1
-done
+wait_api() {
+    for i in {1..60}; do
+        if authorized "$reader" "$base/companies" >/dev/null 2>&1; then return; fi
+        sleep 1
+    done
+    echo "La API no responde" >&2
+    return 1
+}
+wait_api
 post_json() {
     authorized "${3:-$admin}" -H 'Content-Type: application/json' -d "$2" "$base/$1"
+}
+# El envío termina en segundo plano. Espera a que la factura llegue al estado y los intentos indicados.
+expect_invoice() {
+    local current
+    for i in {1..200}; do
+        current=$(authorized "$reader" "$base/invoices/$1" |
+            python3 -c 'import json,sys; data=json.load(sys.stdin); print(data["status"], data["attempts"])')
+        if [[ "$current" == "$2 $3" ]]; then echo "Factura $1: $current"; return; fi
+        if [[ "$current" =~ ^(SENT|FAILED) ]]; then break; fi
+        sleep 0.2
+    done
+    echo "Factura $1: se esperaba $2 $3 y está en $current" >&2
+    return 1
 }
 post_json companies '{"name":"Demo"}' "$platform"
 post_json customers '{"companyId":1,"name":"Cliente","email":"demo@example.org"}'
 post_json invoices '{"customerId":1,"number":"F-001","amount":42.75}'
 post_json invoices/1/send '{"provider":"RECOVER"}'
-authorized "$reader" "$base/invoices/1" |
-    python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["status"]=="SENT" and data["attempts"]==2, data; print(data)'
+expect_invoice 1 SENT 2
 
 # Two independent HTTP requests must serialize on the same PostgreSQL row.
 post_json invoices '{"customerId":1,"number":"F-002","amount":18.50}'
@@ -50,6 +68,7 @@ import json
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
@@ -77,8 +96,10 @@ def get(path):
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
     requests = [pool.submit(send) for _ in range(2)]
     statuses = sorted(request.result() for request in requests)
-assert statuses == [200, 409], statuses
-invoice = get("/invoices/2")
+assert statuses == [202, 409], statuses
+deadline = time.monotonic() + 30
+while (invoice := get("/invoices/2"))["status"] not in ("SENT", "FAILED") and time.monotonic() < deadline:
+    time.sleep(0.2)
 assert invoice["status"] == "SENT" and invoice["attempts"] == 1, invoice
 attempts = [op for op in get("/operations") if op["resourceId"] == 2 and op["action"].startswith("SEND_")]
 assert len(attempts) == 1 and attempts[0]["action"] == "SEND_SUCCESS_SENT", attempts
@@ -114,11 +135,13 @@ check_receipts() {
     [[ "$remote" == "$(confirmed "${alias^^}")" ]] || { echo "Los recibos de $alias no coinciden" >&2; return 1; }
     [[ $(grep -c . <<<"$remote" || true) == "$expected" ]] || { echo "Recuento inesperado en $alias" >&2; return 1; }
 }
-expect_invoice() {
-    authorized "$reader" "$base/invoices/$1" | python3 -c '
-import json,sys
-data=json.load(sys.stdin)
-assert [data["status"], str(data["attempts"])] == sys.argv[1:], data' "$2" "$3"
+wait_receipts() {
+    for i in {1..50}; do
+        if [[ $(receipts "$1" | wc -l) == "$2" ]]; then return; fi
+        sleep 0.2
+    done
+    echo "$1 no ha guardado $2 recibos" >&2
+    return 1
 }
 check_receipts success 1
 check_receipts recover 1
@@ -132,20 +155,36 @@ post_json invoices/3/send '{"provider":"SUCCESS"}'
 expect_invoice 3 SENT 4
 check_receipts success 2
 
-# Respuesta perdida: el proveedor conserva su recibo, pero la API no llegó a confirmarlo.
+# Con el proveedor en pausa se agotan los plazos. Al reanudarlo acepta las llamadas que la API ya abandonó.
 post_json invoices '{"customerId":1,"number":"F-004","amount":10}'
+docker compose pause provider-success
 post_json invoices/4/send '{"provider":"SUCCESS"}'
-docker compose exec -T db psql -q -v ON_ERROR_STOP=1 -U bridge -d bridge <<'SQL'
-update delivery set status='ACTIVE', active_invoice_id=invoice_id, receipt_id=null, lease_until=now()
-where invoice_id=4;
-update invoice set status='PENDING' where id=4;
-SQL
+expect_invoice 4 FAILED 3
+docker compose unpause provider-success
+wait_receipts success 3
 docker compose restart provider-success
 docker compose up -d --wait --no-recreate provider-success
 status=$(authorized "$admin" -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
     -d '{"provider":"RECOVER"}' "$base/invoices/4/send" 2>/dev/null || true)
 [[ "$status" == 409 ]] || { echo "Se esperaba 409 al cambiar de proveedor: $status" >&2; exit 1; }
 post_json invoices/4/send '{"provider":"SUCCESS"}'
-expect_invoice 4 SENT 2
+expect_invoice 4 SENT 4
 check_receipts success 3
-echo "Entrega HTTP verificada con recibos conciliados"
+
+# Caída real: la API muere durante la llamada y el proveedor acepta después. Al volver, recupera el recibo sola.
+post_json invoices '{"customerId":1,"number":"F-005","amount":11}'
+api=$(docker compose ps -q api)
+docker compose pause provider-success
+post_json invoices/5/send '{"provider":"SUCCESS"}'
+expect_invoice 5 PROCESSING 0
+docker kill "$api" >/dev/null
+docker compose unpause provider-success
+wait_receipts success 4
+pending=$(docker compose exec -T db psql -U bridge -d bridge -Atc \
+    "select i.status, i.attempts, d.receipt_id is null from invoice i join delivery d on d.invoice_id=i.id where i.id=5")
+[[ "$pending" == "PROCESSING|0|t" ]] || { echo "Estado inesperado tras la caída: $pending" >&2; exit 1; }
+docker compose up -d --no-recreate api
+wait_api
+expect_invoice 5 SENT 1
+check_receipts success 4
+echo "Entrega HTTP verificada con recibos conciliados y recuperación tras una caída"

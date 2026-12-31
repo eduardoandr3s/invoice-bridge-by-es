@@ -17,9 +17,9 @@ Los identificadores de empresa son cadenas decimales positivas sin ceros inicial
 | `memberships` contiene `"7": "ADMIN"` | Lectura, alta de clientes y facturas y envío en la empresa 7. |
 | Sin membresías | Listados vacíos. |
 
-Una petición sin autenticación válida devuelve 401. Una escritura sin el permiso necesario sobre una empresa visible o un alta sin permiso de plataforma devuelve 403. Para peticiones válidas, los recursos de empresas ajenas reciben el mismo 404 que los inexistentes. La autorización del envío precede a la comprobación de estado y al registro de intentos. Las escrituras requieren `application/json` y otros formatos devuelven 415. Revisa CSRF y CORS antes de añadir autenticación mediante cookies o acceso desde otros orígenes.
+Una petición sin autenticación válida devuelve 401. Una escritura sin el permiso necesario sobre una empresa visible o un alta sin permiso de plataforma devuelve 403. Para peticiones válidas, los recursos de empresas ajenas reciben el mismo 404 que los inexistentes. La autorización del envío precede a la comprobación de estado y al alta del trabajo en la cola. Las escrituras requieren `application/json` y otros formatos devuelven 415. Revisa CSRF y CORS antes de añadir autenticación mediante cookies o acceso desde otros orígenes.
 
-La empresa de una factura se obtiene del cliente autorizado. La auditoría toma el actor de `sub` y la empresa del recurso. Los lectores de la empresa pueden consultar esos identificadores. En la migración desde V1 se conserva el actor original y se resuelve cada referencia según su acción, ya que el mismo ID puede existir en varias tablas. Las operaciones sin atribución fiable quedan fuera de los listados. Para cuantificarlas tras la migración, ejecuta esta consulta con acceso restringido.
+La empresa de una factura se obtiene del cliente autorizado. La auditoría toma el actor de `sub` y la empresa del recurso. Los intentos de envío se atribuyen a quien los solicitó. Los lectores de la empresa pueden consultar esos identificadores. En la migración desde V1 se conserva el actor original y se resuelve cada referencia según su acción, ya que el mismo ID puede existir en varias tablas. Las operaciones sin atribución fiable quedan fuera de los listados. Para cuantificarlas tras la migración, ejecuta esta consulta con acceso restringido.
 
 ```sql
 SELECT count(*) FROM operation WHERE company_id IS NULL;
@@ -43,19 +43,27 @@ Fuera de `local`, el documento, la configuración, los alias y los recursos de S
 
 La referencia `docs/openapi.json` forma parte del repositorio. Revisa sus cambios antes de publicarlos. Usa ejemplos sintéticos y excluye identificadores reales de clientes, credenciales, servidores privados y campos internos de persistencia.
 
+## Cola de envíos
+
+Los permisos sobre la empresa se comprueban al aceptar la solicitud. Un lector recibe 403 y una identidad ajena a la empresa 404, sin trabajo, auditoría ni llamada al proveedor. El motivo de un 409 puede nombrar el proveedor y el modo pendientes y solo lo recibe quien administra la empresa.
+
+Los trabajadores actúan sin usuario autenticado. Cada intento usa la empresa y el sujeto guardados con la solicitud, aunque el token haya caducado. Se guarda el sujeto, nunca el JWT. La base rechaza un trabajo sin sujeto, sin empresa o con una empresa distinta de la de la factura. `OperationLog` admite un actor explícito para este caso. No uses esa variante al atender peticiones.
+
+Una reserva vencida repite la llamada con la misma clave sin intervención. La ausencia de duplicados depende de que el proveedor respete esa clave.
+
 ## Entrega por HTTP
 
-Con `bridge.delivery.mode=http` el cliente solo elige un alias. El destino y la credencial de cada alias se fijan en la configuración del servidor. Los permisos sobre la empresa se comprueban antes de reservar la entrega y al registrar cada intento. Un lector recibe 403 y una identidad ajena a la empresa 404, sin llamada al proveedor. El motivo de un 409 puede nombrar el proveedor y el modo pendientes y solo lo recibe quien administra la empresa.
+Con `bridge.delivery.mode=http` el cliente solo elige un alias. El destino y la credencial de cada alias se fijan en la configuración del servidor.
 
 Cada petición lleva la credencial del alias, la clave de idempotencia, un identificador aleatorio, el número de factura, el importe y la moneda. No incluye el JWT, el ID interno ni datos del cliente. El número es texto libre y llega a cada proveedor que se use, por lo que permite relacionar la factura entre ellos. Evita incluir en él datos personales.
 
-El adaptador no sigue redirecciones ni usa proxies. Cada intento tiene un plazo total que incluye la lectura del cuerpo. Solo se leen las respuestas 200 y 201, hasta 64 KiB con el valor predeterminado. El recibo admite de 1 a 100 letras ASCII, dígitos, guiones y guiones bajos. El resto del contenido remoto se descarta. Los registros de la entrega contienen el alias, el intento, el resultado y el código HTTP o el tipo de error.
+El adaptador no sigue redirecciones ni usa proxies. Cada intento tiene un plazo total que incluye la lectura del cuerpo. Solo se leen las respuestas 200 y 201, hasta 64 KiB con el valor predeterminado. El recibo admite de 1 a 100 letras ASCII, dígitos, guiones y guiones bajos. El resto del contenido remoto se descarta. Los registros de la entrega contienen el alias, el intento, el resultado y el código HTTP o el tipo de error. Los de la cola añaden el ID interno de la entrega cuando se descarta un resultado tardío.
 
 El modo HTTP no arranca si falta un destino o una credencial, si la URL incluye usuario, consulta o fragmento, o si usa HTTP sin `allow-plaintext`. Los errores identifican el alias sin repetir la URL ni la credencial. Asigna una credencial distinta a cada alias y reinicia la aplicación para cambiarla. Con HTTPS, la identidad del proveedor se comprueba con las autoridades de confianza de la JVM. `allow-plaintext` afecta a todos los alias y expone la credencial y la factura a quien observe la red. Resérvalo para redes aisladas.
 
 La API confía en la respuesta del proveedor. Un recibo con formato válido marca la factura como enviada. Un fallo de conexión, una redirección, un 4xx distinto de 409 o un 503 se interpretan como falta de aceptación y permiten elegir otro proveedor, de modo que un proveedor que acepte y responda con error puede provocar una entrega doble. Tras un timeout, una conexión cortada, un 409, otro 5xx o una respuesta 2xx sin recibo válido, la entrega queda incierta y solo admite el mismo proveedor y modo.
 
-La corrección manual de una entrega incierta, descrita en el README, actúa directamente sobre la base. Queda fuera de los permisos y del historial de la API. Restríngela a operadores autorizados, confirma antes con el proveedor que no existe recibo para la clave y deja constancia por separado.
+La corrección manual de una entrega incierta, descrita en el README, actúa directamente sobre la base y no puede cerrar un trabajo que siga en la cola. Queda fuera de los permisos y del historial de la API. Restríngela a operadores autorizados, confirma antes con el proveedor que no existe recibo para la clave y deja constancia por separado.
 
 ## Límites de la demostración
 
@@ -68,9 +76,13 @@ Los proveedores simulados reciben HTTP sin cifrar. Cada uno comparte con la API 
 ## Riesgos pendientes y operación
 
 - Usa el emisor local solo con datos sintéticos en un entorno aislado. Mantén secretos y tokens fuera de Git, informes y capturas. Protege `.env` con permisos 600 y revisa su origen antes de ejecutar `source .env`, que interpreta su contenido como código de shell. Los usuarios con acceso a Docker pueden leer las variables de los contenedores. Excluye localhost de cualquier proxy y evita imprimir la salida de `scripts/token.sh`. No habilites trazas de cabeceras, cuerpos, parámetros SQL ni `set -x` en los scripts. La propiedad `jdk.httpclient.HttpClient.log` puede escribir las credenciales de los proveedores. Revisa también los registros de proxies y del proveedor.
-- Los permisos se evalúan con la información del token. Revocar una membresía puede tardar hasta su vencimiento en surtir efecto. Usa tokens breves, por ejemplo de cinco minutos, y sincroniza los relojes. Prueba la rotación de claves con solapamiento y supervisa la disponibilidad del emisor.
+- Los permisos se evalúan con la información del token. Revocar una membresía puede tardar hasta su vencimiento en surtir efecto y no detiene los envíos ya aceptados, que la API no permite cancelar. Usa tokens breves, por ejemplo de cinco minutos, y sincroniza los relojes. Prueba la rotación de claves con solapamiento y supervisa la disponibilidad del emisor.
 - Los filtros de empresa se aplican en la aplicación. El acceso directo a la base, las copias de seguridad y las consultas nuevas requieren controles propios. Restringe las cuentas de base de datos y comprueba el aislamiento de cada nueva ruta con dos empresas.
 - Antes de usar datos reales, aplica límites de peticiones y tamaño de cabeceras, restringe los intentos de autenticación en el proveedor y define la retención del historial.
 - El modo de entrega predeterminado es `local`. Marca facturas como enviadas sin contactar con ningún proveedor. Comprueba `DELIVERY_MODE` antes de desplegar.
-- Un envío HTTP retiene su hilo hasta 12 s con los plazos predeterminados y no hay límite de envíos simultáneos por empresa. Muchos envíos a un proveedor lento pueden agotar los hilos y afectar a otras empresas. Limita la concurrencia en la entrada HTTP.
+- La cola no limita los trabajos por empresa ni reparte los turnos. Con los valores predeterminados, un proveedor que agota los plazos admite unos 30 intentos por minuto en cada instancia y los envíos de una empresa retrasan los posteriores de las demás a ese proveedor. Limita las solicitudes por empresa en la entrada HTTP y supervisa los trabajos pendientes.
+- Recuperar una reserva no cuenta como intento. Si el resultado nunca se puede guardar o el proceso cae en cada llamada, esta se repite al vencer cada reserva, sin límite. Vigila las facturas que permanezcan en `PROCESSING`.
+- Un trabajo cuya factura no se encuentre en su empresa detendría la cola de su proveedor. Las restricciones de V5 lo impiden. Mantenlas activas al restaurar copias o corregir datos.
+- Cada hilo de la cola ocupa una conexión a la base al reservar y al registrar. Con más de tres hilos por proveedor pueden agotar las diez conexiones predeterminadas y retrasar las peticiones. Ajusta ambos valores a la vez.
+- Si se corta una conexión a la base durante una transacción, los registros incluyen el texto de la consulta SQL sin sus valores. Si la base no está disponible, muestran su dirección. Mientras la cola no se pueda leer por otro error, cada hilo escribe un mensaje por segundo. Restringe el acceso a los registros y limita su tamaño.
 - Un proveedor hostil puede dejar conexiones abiertas en la API si responde con cabeceras excesivas. Se reprodujo con el cliente HTTP de Java 21.0.12.1. Supervisa los descriptores abiertos y conecta solo proveedores de confianza.

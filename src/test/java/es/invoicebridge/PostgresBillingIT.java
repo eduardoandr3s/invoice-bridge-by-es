@@ -1,5 +1,7 @@
 package es.invoicebridge;
 
+import es.invoicebridge.integrations.api.Provider;
+import es.invoicebridge.invoices.internal.QueueDriver;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
@@ -12,6 +14,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
@@ -20,14 +23,15 @@ import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
+@SpringBootTest(properties = "bridge.delivery.workers=0")
 @AutoConfigureMockMvc(print = MockMvcPrint.NONE)
-@Import(JwtIssuer.class)
+@Import({JwtIssuer.class, QueueDriver.class})
 class PostgresBillingIT extends PostgresTestSupport {
     private final JwtIssuer.Accounts accounts = new JwtIssuer.Accounts();
 
@@ -36,6 +40,7 @@ class PostgresBillingIT extends PostgresTestSupport {
     @Autowired JdbcTemplate jdbc;
     @Autowired TransactionTemplate transactions;
     @Autowired Flyway flyway;
+    @Autowired QueueDriver queue;
 
     @Test
     void installsAllMigrationsOnPostgres17() {
@@ -113,30 +118,50 @@ class PostgresBillingIT extends PostgresTestSupport {
         jdbc.execute("alter table operation add constraint reject_recovery check "
                 + "(resource_id <> " + id + " or action <> 'SEND_RECOVER_SENT')");
         try {
-            mvc.perform(write("/api/invoices/" + id + "/send", "{\"provider\":\"RECOVER\"}"))
-                    .andExpect(status().isConflict());
-            assertInvoice(id, "PENDING", 1);
-            assertThat(deliveryActions(id)).containsExactly("SEND_RECOVER_FAILED");
+            assertThat(send(id, "RECOVER")).isEqualTo(202);
+            assertThat(queue.run(Provider.RECOVER)).isTrue();
+            queue.advance(Duration.ofSeconds(5));
+            assertThatThrownBy(() -> queue.run(Provider.RECOVER)).isInstanceOf(DataIntegrityViolationException.class);
+            assertInvoice(id, "PROCESSING", 1);
+            assertThat(deliveryActions(id)).containsExactly("QUEUE_RECOVER", "SEND_RECOVER_FAILED");
         } finally {
             jdbc.execute("alter table operation drop constraint reject_recovery");
         }
-        // La confirmación fallida deja la reserva vigente. Otro envío espera a que caduque y conserva la clave.
+        // La confirmación fallida deja la reserva vigente. Nadie más interviene hasta que caduca y conserva la clave.
         String key = "select idempotency_key from delivery where invoice_id = ? and status = ?";
         var original = jdbc.queryForObject(key, UUID.class, id, "ACTIVE");
         assertThat(send(id, "RECOVER")).isEqualTo(409);
-        assertInvoice(id, "PENDING", 1);
-        assertThat(jdbc.update("update delivery set lease_until = now() - interval '1 second' "
-                + "where invoice_id = ? and lease_until > now()", id)).isEqualTo(1);
+        assertThat(queue.run(Provider.RECOVER)).isFalse();
+        assertInvoice(id, "PROCESSING", 1);
+        queue.advance(Duration.ofSeconds(30));
         assertThat(send(id, "SUCCESS")).isEqualTo(409);
-        assertThat(send(id, "RECOVER")).isEqualTo(200);
-        assertInvoice(id, "SENT", 3);
-        assertThat(deliveryActions(id))
-                .containsExactly("SEND_RECOVER_FAILED", "SEND_RECOVER_FAILED", "SEND_RECOVER_SENT");
+        assertThat(send(id, "RECOVER")).isEqualTo(409);
+        assertThat(queue.run(Provider.RECOVER)).isTrue();
+        assertInvoice(id, "SENT", 2);
+        assertThat(deliveryActions(id)).containsExactly("QUEUE_RECOVER", "SEND_RECOVER_FAILED", "SEND_RECOVER_SENT");
         assertThat(jdbc.queryForObject(key, UUID.class, id, "SENT")).isEqualTo(original);
     }
 
     @Test
-    void serializesTwoDeliveriesOnSeparatePostgresConnections() throws Exception {
+    void savesNoPartialJobWhenTheRequestCannotBeAudited() throws Exception {
+        long id = create(invoice(customer(company("Auditoria"), "auditoria")));
+        jdbc.execute("alter table operation add constraint reject_queue check "
+                + "(resource_id <> " + id + " or action <> 'QUEUE_SUCCESS')");
+        try {
+            assertThat(send(id, "SUCCESS")).isEqualTo(409);
+        } finally {
+            jdbc.execute("alter table operation drop constraint reject_queue");
+        }
+        assertInvoice(id, "PENDING", 0);
+        assertThat(jdbc.queryForObject("select count(*) from delivery where invoice_id = ?", Long.class, id)).isZero();
+        assertThat(deliveryActions(id)).isEmpty();
+        assertThat(send(id, "SUCCESS")).isEqualTo(202);
+        queue.finish();
+        assertInvoice(id, "SENT", 1);
+    }
+
+    @Test
+    void serializesTwoRequestsOnSeparatePostgresConnections() throws Exception {
         long id = create(invoice(customer(company("Concurrent"), "concurrent")));
         try (var workers = Executors.newFixedThreadPool(2)) {
             var requests = transactions.execute(tx -> {
@@ -160,11 +185,14 @@ class PostgresBillingIT extends PostgresTestSupport {
                 return List.of(first, second);
             });
             assertThat(List.of(requests.getFirst().get(15, TimeUnit.SECONDS),
-                    requests.getLast().get(15, TimeUnit.SECONDS))).containsExactlyInAnyOrder(200, 409);
+                    requests.getLast().get(15, TimeUnit.SECONDS))).containsExactlyInAnyOrder(202, 409);
         }
-        assertInvoice(id, "SENT", 1);
-        assertThat(deliveryActions(id)).containsExactly("SEND_SUCCESS_SENT");
+        assertInvoice(id, "QUEUED", 0);
+        assertThat(deliveryActions(id)).containsExactly("QUEUE_SUCCESS");
         assertThat(jdbc.queryForObject("select count(*) from delivery where invoice_id = ?", Long.class, id)).isEqualTo(1L);
+        queue.finish();
+        assertInvoice(id, "SENT", 1);
+        assertThat(deliveryActions(id)).containsExactly("QUEUE_SUCCESS", "SEND_SUCCESS_SENT");
     }
 
     private int send(long id, String provider) throws Exception {
@@ -178,8 +206,8 @@ class PostgresBillingIT extends PostgresTestSupport {
     }
 
     private List<String> deliveryActions(long id) {
-        return jdbc.queryForList("select action from operation where resource_id = ? and action like 'SEND%' order by id",
-                String.class, id);
+        return jdbc.queryForList("select action from operation where resource_id = ? "
+                + "and action similar to '(QUEUE|SEND)%' order by id", String.class, id);
     }
 
     private long company(String name) throws Exception {
