@@ -10,6 +10,7 @@ import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
@@ -69,7 +70,7 @@ class SecurityConfig {
     }
 
     @Bean
-    SecurityFilterChain apiSecurity(HttpSecurity http) throws Exception {
+    SecurityFilterChain apiSecurity(HttpSecurity http, Environment environment) throws Exception {
         return http
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .requestCache(cache -> cache.disable())
@@ -82,10 +83,16 @@ class SecurityConfig {
                         }))
                 // Browser forms cannot submit application/json. Keep cross-origin requests disabled.
                 .csrf(csrf -> csrf.disable())
-                .authorizeHttpRequests(auth -> auth
-                        .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/companies").hasAuthority("PLATFORM_ADMIN")
-                        .anyRequest().authenticated())
+                .authorizeHttpRequests(auth -> {
+                    auth.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll();
+                    if (environment.matchesProfiles("local")) {
+                        auth.requestMatchers(HttpMethod.GET, "/v3/api-docs", "/v3/api-docs/swagger-config",
+                                "/swagger-ui/**").permitAll();
+                    }
+                    auth.requestMatchers(HttpMethod.POST, "/api/companies").hasAuthority("PLATFORM_ADMIN")
+                            .requestMatchers("/api/**").authenticated()
+                            .anyRequest().denyAll();
+                })
                 .addFilterAfter(requireJson(), AuthorizationFilter.class)
                 .build();
     }

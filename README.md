@@ -111,6 +111,39 @@ Fuera de Compose, configura `OIDC_ISSUER` con el emisor exacto y `OIDC_JWKS_URI`
 
 El permiso de plataforma permite crear empresas. El emisor asigna después cada membresía. En el ejemplo, el sujeto puede escribir en la empresa 1 y consultar ambas. Un token inválido devuelve 401, una escritura sin permisos en una empresa visible devuelve 403 y un recurso ajeno devuelve 404. V2 conserva las operaciones históricas sin atribución comprobable fuera de los listados y registra su recuento al migrar.
 
+## Referencia de la API
+
+El [contrato OpenAPI 3.1](docs/openapi.json) describe las nueve operaciones, los permisos por empresa, las dos formas de alta de facturas y el envío síncrono. El servidor relativo `/` evita fijar el host de desarrollo. Los ejemplos contienen datos sintéticos.
+
+### Consultar Swagger UI
+
+El perfil `local` sirve la interfaz de solo lectura y el JSON en la interfaz de bucle local. La configuración normal de Compose mantiene desactivada la documentación. Para explorarla sin crear datos en PostgreSQL, ejecuta desde la raíz con Java 21 y el puerto 18090 libre.
+
+```bash
+(
+  export DB_URL='jdbc:h2:mem:docs;MODE=PostgreSQL'
+  export DB_PASSWORD=$(openssl rand -hex 16)
+  export OIDC_ISSUER=http://127.0.0.1:8180/realms/bridge
+  export OIDC_JWKS_URI="$OIDC_ISSUER/protocol/openid-connect/certs"
+  export SERVER_PORT=18090
+  ./mvnw spring-boot:run -Dspring-boot.run.profiles=local -Dspring-boot.run.useTestClasspath=true
+)
+```
+
+Abre [Swagger UI](http://127.0.0.1:18090/swagger-ui/index.html) o [el JSON generado](http://127.0.0.1:18090/v3/api-docs). Para ver la documentación no hace falta arrancar Keycloak. Las rutas `/api` siguen exigiendo JWT. La interfaz tiene desactivados el envío de peticiones, el validador externo y la persistencia de credenciales. Pulsa Ctrl+C para detener la aplicación y descartar la base en memoria.
+
+### Actualizar el contrato
+
+Cuando cambien las rutas o los DTO, revisa las anotaciones de los controladores y los esquemas, las respuestas y los ejemplos en `web`. Genera la referencia con el perfil local de prueba y revisa las diferencias antes de incorporar el archivo.
+
+```bash
+./mvnw -Dtest=OpenApiReferenceTest -Dopenapi.update=true test
+git diff -- docs/openapi.json
+./mvnw verify
+```
+
+La verificación compara el JSON con la referencia, contrasta los métodos y rutas con Spring MVC y ejecuta los ejemplos con MockMvc. También valida los cuerpos de las respuestas y ejemplos contra sus esquemas y comprueba los permisos en ambos perfiles. Consulta las [opciones de springdoc](https://springdoc.org/properties.html) para más información.
+
 ## Verificación y desarrollo
 
 - Con JDK 21, ejecuta `./mvnw test` para las pruebas rápidas de Surefire con JUnit, Mockito, ArchUnit y MockMvc sobre H2. No requieren Docker.

@@ -35,6 +35,14 @@ El alta de facturas limita el cuerpo a 256 KiB antes de deserializar el JSON, in
 
 Trata las descripciones como texto libre. Evita incluir secretos o datos personales innecesarios y aplica la codificación adecuada al mostrarlas en HTML o exportarlas a hojas de cálculo.
 
+## Documentación de la API
+
+El perfil `local` permite consultar el contrato y Swagger UI sin credenciales en la interfaz de bucle local. Las rutas de negocio bajo `/api` siguen exigiendo JWT y los permisos de cada operación. La interfaz sirve para consultar el contrato y tiene desactivados el envío de operaciones y la persistencia de credenciales. Evita introducir tokens en ella.
+
+Fuera de `local`, el documento, la configuración, los alias y los recursos de Swagger UI permanecen inaccesibles incluso con permisos de administración. Conserva este perfil desactivado en servidores compartidos. Otros procesos del mismo equipo pueden acceder al puerto local y una redirección de puertos o un proxy podría exponerlo a terceros.
+
+La referencia `docs/openapi.json` forma parte del repositorio. Revisa sus cambios antes de publicarlos. Usa ejemplos sintéticos y excluye identificadores reales de clientes, credenciales, servidores privados y campos internos de persistencia.
+
 ## Límites de la demostración
 
 En Compose, el emisor es `http://127.0.0.1:8180/realms/bridge` y la API obtiene las claves por la red interna. El tráfico HTTP sin cifrar exige confiar en el host y los contenedores de esa red. Los clientes `platform`, `admin` y `reader` usan `client_credentials`. El sujeto identifica la cuenta de servicio. Quienes compartan su secreto tendrán el mismo actor en la auditoría. Keycloak no tiene volumen persistente en esta configuración. Al recrearlo, las claves y los sujetos pueden cambiar. Para usuarios reales usa identidades individuales y un emisor persistente.
